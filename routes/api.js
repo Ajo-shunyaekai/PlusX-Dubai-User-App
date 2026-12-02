@@ -13,7 +13,7 @@ import { stationList, stationDetail, nearestChargerList } from '../controller/ap
 
 import { serviceRequest, requestList, requestDetails, evChargerList, accessoriesList, evchargerDetails, purchaseHistoryList, purchaseHistoryDetails  } from '../controller/api/ChargingInstallationServiceController.js';
 
-import { rsaInvoice, pickAndDropInvoice, portableChargerInvoice, scanChargerInvoiceNew } from '../controller/InvoiceController.js';
+import { rsaInvoice, pickAndDropInvoice, portableChargerInvoice, scanChargerInvoiceNew, partnerChargerInvoiceNew } from '../controller/InvoiceController.js';
 // Legacy scan invoice (no map-table awareness)
 // import { scanChargerInvoice } from '../controller/InvoiceController.js';
 
@@ -48,6 +48,16 @@ import {
     scanChargeInvoices,
     scanChargeInvoiceDetail,
 } from '../controller/api/ScanChargerControllerNew.js';
+
+import {
+    partnerChargeProfile,
+    partnerChargingStart,
+    partnerStopCharge,
+    partnerChargingDetail,
+    partnerChargingHistory,
+    partnerChargeInvoices,
+    partnerChargeInvoiceDetail,
+} from '../controller/api/PartnerScanChargeController.js';
  
 import rateLimit from 'express-rate-limit';
 
@@ -195,6 +205,7 @@ const authzAndAuthRoutes = [
     { method: 'post', path: '/create-pick-drop-invoice',            handler: pickAndDropInvoice },
     { method: 'post', path: '/create-portable-charger-invoice',     handler: portableChargerInvoice },
     { method: 'post', path: '/create-scan-charge-invoice',          handler: scanChargerInvoiceNew },
+    { method: 'post', path: '/create-partner-charge-invoice',       handler: partnerChargerInvoiceNew },
 
     // EV Charger
     { method: 'get',  path: '/ev-charger-list',    handler: evChargerList },
@@ -229,6 +240,15 @@ const authzAndAuthRoutes = [
     // { method: 'get',   path: '/scan-charge-history-new',           handler: chargingHistory },
     // { method: 'get',   path: '/scan-charge-invoice-list-new',      handler: scanChargeInvoices },
     // { method: 'get',   path: '/scan-charge-invoice-detail-new',    handler: scanChargeInvoiceDetail },
+
+    // Partner Scan Charge — assigned partner station customers (connector-aware)
+    { method: 'get',   path: '/partner-charge-profile',           handler: partnerChargeProfile },
+    { method: 'post',  path: '/start-partner-charge',             handler: partnerChargingStart },
+    { method: 'post',  path: '/stop-partner-charge',              handler: partnerStopCharge },
+    { method: 'get',   path: '/partner-charge-detail',            handler: partnerChargingDetail },
+    { method: 'get',   path: '/partner-charge-history',           handler: partnerChargingHistory },
+    { method: 'get',   path: '/partner-charge-invoice-list',      handler: partnerChargeInvoices },
+    { method: 'get',   path: '/partner-charge-invoice-detail',    handler: partnerChargeInvoiceDetail },
 ];
 
 // Define your upload rules in a config map

@@ -361,6 +361,57 @@ export const rsaInvoice = asyncHandler(async (req, resp) => {
  * Confirms Stripe payment for a pending scan-charge invoice owned by the rider.
  * Limits are overall per resident — no per-community payment restriction.
  */
+/**
+ * POST /create-partner-charge-invoice
+ * Confirms Stripe payment for a pending partner-charge invoice.
+ */
+export const partnerChargerInvoiceNew = asyncHandler(async (req, resp) => {
+    const { rider_id, invoice_id, session_id } = mergeParam(req);
+    const { isValid, errors } = validateFields(mergeParam(req), {
+        rider_id   : ['required'],
+        invoice_id : ['required'],
+        session_id : ['required'],
+    });
+    if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
+
+    try {
+        const checkOrder = await queryDB(`
+            SELECT invoice_id, invoice_status
+            FROM partner_charger_invoice
+            WHERE invoice_id = ? AND rider_id = ? AND invoice_status = ?
+            LIMIT 1
+        `, [invoice_id, rider_id, 0]);
+
+        if (!checkOrder) {
+            return resp.json({
+                message : ['No pending invoice was found. The payment may have already been completed.'],
+                status  : 1,
+                code    : 200,
+            });
+        }
+
+        const session = await stripe.checkout.sessions.retrieve(session_id);
+        const paymentIntentId = session.payment_intent;
+
+        await updateRecord(
+            'partner_charger_invoice',
+            { invoice_status: 1, payment_intent_id: paymentIntentId },
+            ['invoice_id', 'rider_id'],
+            [invoice_id, rider_id]
+        );
+
+        return resp.json({
+            message : ['Your invoice has been paid successfully. Thank you for your payment.'],
+            status  : 1,
+            code    : 200,
+            data    : { invoice_id },
+        });
+    } catch (err) {
+        console.error('partnerChargerInvoiceNew:', err);
+        tryCatchErrorHandler(req.originalUrl, err, resp);
+    }
+});
+
 export const scanChargerInvoiceNew = asyncHandler(async (req, resp) => {
     const { rider_id, invoice_id, session_id } = mergeParam(req);
     const { isValid, errors } = validateFields(mergeParam(req), {

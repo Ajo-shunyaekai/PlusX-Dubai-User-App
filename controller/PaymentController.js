@@ -734,6 +734,9 @@ const updateBoking = async (booking_type, booking_id, rider_id, payment_intent_i
         case 'SCI':
             await updateRecord('scan_charger_invoice', {payment_intent_id}, ['invoice_id', 'rider_id'], whereArr );
             break;
+        case 'PCI':
+            await updateRecord('partner_charger_invoice', { payment_intent_id }, ['invoice_id', 'rider_id'], whereArr);
+            break;
         default:
             console.log('Unknown booking type');
             break;
@@ -755,6 +758,9 @@ const sendDescBooking = async (booking_type, booking_id,  ) => {
 
         case 'SCI':
             return `Scan Charge Invoice - ${booking_id}`;
+
+        case 'PCI':
+            return `Partner Charge Invoice - ${booking_id}`;
 
         default:
             console.log('Unknown booking type');

@@ -11,6 +11,8 @@ import { mergeParam, generateRandomPassword, checkNumber, generateOTP, storeOTP,
 dotenv.config();
 import { tryCatchErrorHandler } from "../../middleware/errorHandler.js";
 import { removeAllCards } from '../PaymentController.js';
+import { linkPartnerChargerCustomerToRider, countPartnerCustomerForRider } from './partnerChargerUtils.js';
+import { partnerChargingDetailForHome } from './PartnerScanChargeController.js';
 
 // Link admin-created charger installation inquiries to rider when mobile_no matches rider_mobile
 const linkChargerInstallationInquiryToRider = async (riderId, riderMobile) => {
@@ -21,6 +23,7 @@ const linkChargerInstallationInquiryToRider = async (riderId, riderMobile) => {
 };
 
 const OFFLINE_RIDER_SOURCES = ['Rsa Offline', 'CI Offline', 'Admin Offline', 'Admin Offl'];
+const PARTNER_RIDER_SOURCE  = 'Partner Charger';
 
 const isIncompleteOfflineRider = (rider) => {
     if (!rider) return false;
@@ -29,6 +32,15 @@ const isIncompleteOfflineRider = (rider) => {
     // Admin-created riders usually have no access_token until first app login/register.
     return !rider.access_token || Number(rider.status) === 0;
 };
+
+const isIncompletePartnerRider = (rider) => {
+    if (!rider) return false;
+    if (String(rider.added_from || '').trim() !== PARTNER_RIDER_SOURCE) return false;
+    return !rider.access_token || Number(rider.status) === 0;
+};
+
+const canCompleteSignupOnExistingRider = (rider) =>
+    isIncompleteOfflineRider(rider) || isIncompletePartnerRider(rider);
 
 const splitCustomerName = (fullName = '') => {
     const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
@@ -252,7 +264,7 @@ export const register = asyncHandler(async (req, resp) => {
         [rider_mobile]
     );
 
-    if (existingRider && !isIncompleteOfflineRider(existingRider)) {
+    if (existingRider && !canCompleteSignupOnExistingRider(existingRider)) {
         return resp.json({
             status  : 0,
             code    : 422,
@@ -274,9 +286,10 @@ export const register = asyncHandler(async (req, resp) => {
     const token    = crypto.randomBytes(12).toString('hex');
     let riderId;
 
-    if (existingRider && isIncompleteOfflineRider(existingRider)) {
-        // Complete admin-created offline rider instead of inserting a duplicate.
+    if (existingRider && canCompleteSignupOnExistingRider(existingRider)) {
+        // Complete admin-created offline / partner rider instead of inserting a duplicate.
         riderId = existingRider.rider_id;
+        const keepPartnerSource = isIncompletePartnerRider(existingRider);
         await updateRecord('riders', {
             rider_name   : first_name,
             last_name    : last_name,
@@ -286,7 +299,7 @@ export const register = asyncHandler(async (req, resp) => {
             access_token : token,
             status       : 1,
             fcm_token    : fcm_token,
-            added_from   : platform,
+            added_from   : keepPartnerSource ? PARTNER_RIDER_SOURCE : platform,
         }, ['id'], [existingRider.id]);
     } else {
         const rider = await insertRecord('riders',
@@ -317,6 +330,16 @@ export const register = asyncHandler(async (req, resp) => {
         console.error('[register] offline RSA link skipped:', linkErr.message);
     }
 
+    try {
+        await linkPartnerChargerCustomerToRider(riderId, rider_mobile, {
+            customer_name : `${first_name} ${last_name}`.trim(),
+            rider_email,
+            emirates,
+        });
+    } catch (linkErr) {
+        console.error('[register] partner customer link skipped:', linkErr.message);
+    }
+
     delOTP(fullMobile);
 
     // Resident if community_resident row exists (map may be populated by admin after signup)
@@ -326,6 +349,8 @@ export const register = asyncHandler(async (req, resp) => {
         WHERE resident_mobile = ?`,
         [ rider_mobile ]
     );
+
+    const is_partner_charger = await countPartnerCustomerForRider(riderId);
 
     const result = {
         image_url    : `${process.env.DIR_UPLOADS}rider_profile/`,
@@ -339,6 +364,7 @@ export const register = asyncHandler(async (req, resp) => {
         emirates     : emirates,
         access_token : token,
         is_resident  : !rsidentData ? 0 : 1,
+        is_partner_charger,
     };
     return resp.json({ status : 1, code : 200, message : ["Rider registered successfully"], result : result});
 });
@@ -375,7 +401,7 @@ export const regsCreateOTP = asyncHandler(async (req, resp) => {
         return resp.json({ status: 0, code: 422, message: ['The provided number already exists.'] });
     }
 
-    if (existingRider && !isIncompleteOfflineRider(existingRider)) {
+    if (existingRider && !canCompleteSignupOnExistingRider(existingRider)) {
         return resp.json({
             status  : 0,
             code    : 422,
@@ -413,7 +439,7 @@ export const regsCreateOTP = asyncHandler(async (req, resp) => {
             data                     : '',
             message                  : ['OTP sent successfully!'],
             can_register             : 1,
-            incomplete_offline_rider : existingRider && isIncompleteOfflineRider(existingRider) ? 1 : 0,
+            incomplete_offline_rider : existingRider && canCompleteSignupOnExistingRider(existingRider) ? 1 : 0,
             has_offline_booking      : prefill && !existingRider ? 1 : 0,
             prefill                  : prefill || null,
         });
@@ -555,6 +581,18 @@ export const verifyOTP = asyncHandler(async (req, resp) => {
         console.error('[verifyOTP] offline RSA link skipped:', linkErr.message);
     }
 
+    try {
+        await linkPartnerChargerCustomerToRider(riderData.rider_id, mobile, {
+            customer_name : `${riderData.rider_name || ''} ${riderData.last_name || ''}`.trim(),
+            rider_email   : riderData.rider_email,
+            emirates      : riderData.emirates,
+        });
+    } catch (linkErr) {
+        console.error('[verifyOTP] partner customer link skipped:', linkErr.message);
+    }
+
+    const is_partner_charger = await countPartnerCustomerForRider(riderData.rider_id);
+
     let respResult = {
         image_url     : `${process.env.DIR_UPLOADS}rider_profile/`,
         rider_id      : riderData.rider_id,
@@ -567,6 +605,7 @@ export const verifyOTP = asyncHandler(async (req, resp) => {
         emirates      : riderData.emirates,
         access_token  : token,
         is_resident   : riderData.resident_count,
+        is_partner_charger,
     };
     return resp.json({message: [ "Login successful!" ], status: 1, code: 200, is_login: 1, result: respResult});
 });
@@ -668,6 +707,13 @@ export const home = asyncHandler(async (req, resp) => {
             ) AS resident_count,
             (
                 SELECT COUNT(*)
+                FROM partner_charger_customers pcc
+                WHERE pcc.status = 1
+                  AND (pcc.rider_id = r.rider_id
+                       OR (pcc.rider_id IS NULL AND pcc.mobile_number = r.rider_mobile))
+            ) AS partner_customer_count,
+            (
+                SELECT COUNT(*)
                 FROM purchase_history pu
                 WHERE pu.customer_mobile = r.rider_mobile
             ) AS purchase_history_count,
@@ -689,6 +735,7 @@ export const home = asyncHandler(async (req, resp) => {
         rider_name             : riderData.rider_name,
         notification_count     : riderData.notification_count,
         is_resident            : riderData.resident_count,
+        is_partner_charger     : riderData.partner_customer_count,
         purchase_history_count : riderData.purchase_history_count,
         charge_share_count     : riderData.charge_share_count,
     };
@@ -698,7 +745,7 @@ export const home = asyncHandler(async (req, resp) => {
     const currTime = now.format("HH:mm:ss");
     const rider_mobile = riderData.rider_mobile;
 
-    const [ orderData, pickDropData, podBookingData, priceData, scanChargingData, packageCountObj ] = await Promise.all([
+    const [ orderData, pickDropData, podBookingData, priceData, scanChargingData, partnerChargingData, packageCountObj ] = await Promise.all([
         // Road assistance
         queryDB( `
             SELECT
@@ -758,6 +805,7 @@ export const home = asyncHandler(async (req, resp) => {
         ),
         // Scan charging details
         scanChargingDetail(rider_id),
+        partnerChargingDetailForHome(rider_id),
         // package count
         queryDB(`
             SELECT count(*) as packageCount   
@@ -851,6 +899,7 @@ export const home = asyncHandler(async (req, resp) => {
         status                    : 1,
         code                      : 200,
         scanChargingData    : scanChargingData,
+        partnerChargingData : partnerChargingData,
         chargingPackageData : chargingPackageData,
         packageCount        : packageCountObj.packageCount,
         new_user_popup,

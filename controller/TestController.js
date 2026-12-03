@@ -16,7 +16,8 @@ dotenv.config();
 import { tryCatchErrorHandler } from "../middleware/errorHandler.js";
 import client, { io } from '../server.js'; // client: MQTT relay OFF for scan-charge cron
 import { PARTNER_SESSION_TABLE } from './api/partnerChargerUtils.js';
-import { mockIotOnSessionStop, nextIotSessionId } from './api/partnerChargerMockIot.js';
+import { mockIotOnSessionStop, nextIotSessionId, recordPartnerChargeHistory } from './api/partnerChargerMockIot.js';
+import { isManualChargingMode } from './api/partnerChargerMeter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -710,7 +711,7 @@ export const partnerChargerCheckCron = async () => {
         const [rows] = await db.execute(`
             SELECT
                 b.booking_id, b.charger_id, b.connector_id, b.start_kwh, b.start_time,
-                b.rider_id, b.customer_data,
+                b.rider_id, b.customer_data, pc.charging_mode,
                 (
                     SELECT pch.energy
                     FROM partner_charger_data_history pch
@@ -721,6 +722,7 @@ export const partnerChargerCheckCron = async () => {
                 rd.fcm_token
             FROM ${PARTNER_SESSION_TABLE} b
             LEFT JOIN riders AS rd ON rd.rider_id = b.rider_id
+            LEFT JOIN partner_chargers AS pc ON pc.charger_id = b.charger_id
             WHERE b.status = 'S' AND b.created_at <= NOW() - INTERVAL 1 MINUTE
             HAVING current_energy < 1
         `);
@@ -742,6 +744,16 @@ export const partnerChargerCheckCron = async () => {
                         start_kwh    : row.start_kwh,
                     });
                     currentReading = parseFloat(end_kwh) || currentReading;
+                } else if (isManualChargingMode(row.charging_mode)) {
+                    const iot_session_id = customer_data.iot_session_id
+                        || await nextIotSessionId(row.charger_id);
+                    await recordPartnerChargeHistory({
+                        charger_id   : row.charger_id,
+                        connector_id : row.connector_id,
+                        session_id   : iot_session_id,
+                        status       : 'completed',
+                        energy       : currentReading,
+                    });
                 }
 
                 const startKwh = parseFloat(row.start_kwh) || 0;

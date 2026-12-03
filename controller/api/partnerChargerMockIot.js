@@ -57,6 +57,33 @@ export const ensureMockMeterBaseline = async (charger_id, connector_id) => {
     return { energy, power, created_at };
 };
 
+/** App-side history when no IoT gateway is writing (manual chargers). */
+export const recordPartnerChargeHistory = async ({
+    charger_id,
+    connector_id,
+    session_id,
+    status,
+    energy,
+    power = null,
+    voltage = null,
+    current = null,
+}) => {
+    const created_at = nowDubai();
+    const energyValue = Number.isFinite(parseFloat(energy)) ? parseFloat(energy).toFixed(4) : '0.0000';
+
+    await insertRecord(
+        'partner_charger_session_history',
+        ['session_id', 'charger_id', 'connector_id', 'error_code', 'status', 'created_at'],
+        [String(session_id), charger_id, connector_id, null, status, created_at]
+    );
+
+    await insertRecord(
+        'partner_charger_data_history',
+        ['charger_id', 'connector_id', 'energy', 'power', 'voltage', 'current', 'created_at'],
+        [charger_id, connector_id, energyValue, power, voltage, current, created_at]
+    );
+};
+
 export const mockIotOnSessionStart = async ({
     charger_id,
     connector_id,

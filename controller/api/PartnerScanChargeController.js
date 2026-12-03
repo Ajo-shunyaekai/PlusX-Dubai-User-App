@@ -23,6 +23,7 @@ import {
     mockIotOnSessionStart,
     mockIotOnSessionStop,
     nextIotSessionId,
+    recordPartnerChargeHistory,
 } from './partnerChargerMockIot.js';
 import { resolveBillingMonthRange, listSessionsForCustomerMonth } from './partnerChargerBilling.js';
 import {
@@ -58,6 +59,7 @@ const buildCustomerSnapshot = (customer, charger) => ({
     extra_charge_per_min_aed     : customer.extra_charge_per_min_aed,
     charging_type                : charger.charging_type,
     unit_price                   : charger.unit_price,
+    charging_mode                : charger.charging_mode,
 });
 
 const computeSessionAmounts = (charging_type, unit_price, total_consumption, extra_minutes, extra_charge_per_min) => {
@@ -356,23 +358,38 @@ export const partnerChargingStart = async (req, resp) => {
             );
         }
 
-        if (mockIot) {
+        const manualHistory = !mockIot && isManualChargingMode(charger.charging_mode);
+        if (mockIot || manualHistory) {
             const start_kwh = parseFloat(meter?.energy || 0);
             const iot_session_id = await nextIotSessionId(charger_id);
-            await mockIotOnSessionStart({
-                charger_id,
-                connector_id,
-                iot_session_id,
-                start_kwh,
-            });
-            const customer_data_with_iot = {
-                ...customer_data,
-                iot_session_id,
-                mock_iot: true,
-            };
+            if (mockIot) {
+                await mockIotOnSessionStart({
+                    charger_id,
+                    connector_id,
+                    iot_session_id,
+                    start_kwh,
+                });
+            } else {
+                await recordPartnerChargeHistory({
+                    charger_id,
+                    connector_id,
+                    session_id : iot_session_id,
+                    status     : 'charging',
+                    energy     : start_kwh,
+                    power      : meter?.power ?? null,
+                });
+            }
             await updateRecord(
                 PARTNER_SESSION_TABLE,
-                { customer_data: customer_data_with_iot, start_kwh },
+                {
+                    customer_data: {
+                        ...customer_data,
+                        iot_session_id,
+                        mock_iot: mockIot,
+                    },
+                    start_kwh,
+                    source_session_id: iot_session_id,
+                },
                 ['booking_id'],
                 [booking_id]
             );
@@ -422,6 +439,13 @@ export const partnerStopCharge = async (req, resp) => {
             ? JSON.parse(chargingData.customer_data)
             : (chargingData.customer_data || {});
 
+        const chargerMode = await queryDB(
+            `SELECT charging_mode FROM partner_chargers WHERE charger_id = ? LIMIT 1`,
+            [chargingData.charger_id]
+        );
+        const manualHistory = !isPartnerChargeMockIot()
+            && isManualChargingMode(chargerMode?.charging_mode || customer_data_parsed.charging_mode);
+
         if (isPartnerChargeMockIot()) {
             const iot_session_id = customer_data_parsed.iot_session_id
                 || await nextIotSessionId(chargingData.charger_id);
@@ -430,6 +454,18 @@ export const partnerStopCharge = async (req, resp) => {
                 connector_id : chargingData.connector_id,
                 iot_session_id,
                 start_kwh    : chargingData.start_kwh,
+            });
+        } else if (manualHistory) {
+            const iot_session_id = customer_data_parsed.iot_session_id
+                || await nextIotSessionId(chargingData.charger_id);
+            const meterNow = await latestMeterSample(chargingData.charger_id, chargingData.connector_id);
+            await recordPartnerChargeHistory({
+                charger_id   : chargingData.charger_id,
+                connector_id : chargingData.connector_id,
+                session_id   : iot_session_id,
+                status       : 'completed',
+                energy       : parseFloat(meterNow?.energy ?? chargingData.start_kwh ?? 0),
+                power        : meterNow?.power ?? null,
             });
         }
 

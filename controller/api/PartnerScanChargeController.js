@@ -24,8 +24,17 @@ import {
     mockIotOnSessionStop,
     nextIotSessionId,
 } from './partnerChargerMockIot.js';
-
-const VAT_RATE = 5;
+import { resolveBillingMonthRange, listSessionsForCustomerMonth } from './partnerChargerBilling.js';
+import {
+    partnerInvoiceAppDetailSelect,
+    partnerInvoiceAppListSelect,
+} from './partnerChargerInvoiceDb.js';
+import {
+    latestMeterSample,
+    resolveMeterForPartnerStart,
+    partnerChargerOfflineContent,
+    isManualChargingMode,
+} from './partnerChargerMeter.js';
 
 const callPartnerHardwareStart = async (charger_id, connector_id) => {
     const base = (process.env.PARTNER_CHARGE_API_BASE_URL || 'https://someplusxurl.com').replace(/\/$/, '');
@@ -36,15 +45,6 @@ const callPartnerHardwareStart = async (charger_id, connector_id) => {
         timeout: 15000,
     });
 };
-
-const latestMeterSample = async (charger_id, connector_id) => queryDB(
-    `SELECT energy, power, created_at
-     FROM partner_charger_data_history
-     WHERE charger_id = ? AND connector_id = ?
-     ORDER BY created_at DESC
-     LIMIT 1`,
-    [charger_id, connector_id]
-);
 
 const buildCustomerSnapshot = (customer, charger) => ({
     customer_id                  : customer.customer_id,
@@ -67,50 +67,6 @@ const computeSessionAmounts = (charging_type, unit_price, total_consumption, ext
     const extra_amount = parseFloat((extra_minutes * (parseFloat(extra_charge_per_min) || 0)).toFixed(4));
     const subtotal = parseFloat((energy_amount + extra_amount).toFixed(4));
     return { energy_amount, extra_amount, subtotal };
-};
-
-const maybeCreatePartnerInvoice = async ({
-    rider_id,
-    customer,
-    booking_id,
-    charger_id,
-    connector_id,
-    charging_type,
-    unit_price,
-    total_consumption,
-    extra_minutes,
-    energy_amount,
-    extra_amount,
-    subtotal,
-}) => {
-    if (subtotal <= 0) return null;
-
-    const vat = parseFloat(((subtotal * VAT_RATE) / 100).toFixed(4));
-    const total_amount = parseFloat((subtotal + vat).toFixed(4));
-
-    const insert = await insertRecord(
-        PARTNER_INVOICE_TABLE,
-        [
-            'invoice_id', 'rider_id', 'customer_id', 'booking_id',
-            'customer_name', 'customer_email', 'station_id', 'station_name',
-            'charger_id', 'connector_id', 'charging_type', 'unit_price',
-            'total_consumption', 'energy_amount', 'over_time_min', 'extra_charge_per_min',
-            'extra_charge_total', 'subtotal', 'vat', 'total_amount', 'invoice_status',
-        ],
-        [
-            'invoice_id', rider_id, customer.customer_id, booking_id,
-            customer.customer_name, customer.email, customer.station_id, customer.station_name,
-            charger_id, connector_id, charging_type, unit_price,
-            total_consumption, energy_amount, extra_minutes, customer.extra_charge_per_min_aed,
-            extra_amount, subtotal, vat, total_amount, 0,
-        ]
-    );
-
-    if (!insert?.insertId) return null;
-
-    const invoice_id = `PINV${String(insert.insertId).padStart(4, '0')}`;
-    await updateRecord(PARTNER_INVOICE_TABLE, { invoice_id }, ['id'], [insert.insertId]);
-    return { invoice_id, subtotal, vat, total_amount, requires_payment: 1 };
 };
 
 /** GET /partner-charge-profile */
@@ -224,7 +180,8 @@ export const partnerChargingStart = async (req, resp) => {
         }
 
         const charger = await queryDB(
-            `SELECT charger_id, charging_type, unit_price, connector_count, charger_status, status
+            `SELECT charger_id, charging_type, unit_price, connector_count,
+                    charger_status, charging_mode, status
              FROM partner_chargers
              WHERE charger_id = ? AND status = 1
              LIMIT 1`,
@@ -324,15 +281,9 @@ export const partnerChargingStart = async (req, resp) => {
         if (mockIot) {
             meter = await ensureMockMeterBaseline(charger_id, connector_id);
         } else {
-            meter = await latestMeterSample(charger_id, connector_id);
-            if (!meter || !meter.created_at) {
-                const contentData = await queryDB(
-                    `SELECT content, additional_content AS contact_no
-                     FROM response_content
-                     WHERE module_name = ? AND response_type = ? AND status = 1
-                     ORDER BY id DESC LIMIT 1`,
-                    ['partner-charger', 'offline']
-                );
+            const meterGate = await resolveMeterForPartnerStart(charger_id, connector_id, charger);
+            if (!meterGate.ok) {
+                const contentData = await partnerChargerOfflineContent();
                 if (contentData?.content) {
                     return resp.json({
                         status          : 0,
@@ -341,39 +292,29 @@ export const partnerChargingStart = async (req, resp) => {
                         teamContactNo   : contentData.contact_no,
                     });
                 }
+                const hasHistory = Boolean(meterGate.meter?.created_at);
                 return resp.json({
-                    message : ['Charger is offline or not sending meter data. Please try again later.'],
+                    message : [hasHistory
+                        ? 'Charger is offline.'
+                        : 'Charger is offline or not sending meter data. Please try again later.'],
                     status  : 0,
                     code    : 201,
                 });
             }
-
-            const sampleMoment = moment.tz(meter.created_at, 'Asia/Dubai');
-            const sampleAgeMinutes = sampleMoment.isValid()
-                ? moment().tz('Asia/Dubai').diff(sampleMoment, 'minutes')
-                : Number.POSITIVE_INFINITY;
-            if (sampleAgeMinutes > 5) {
-                const contentData = await queryDB(
-                    `SELECT content, additional_content AS contact_no
-                     FROM response_content
-                     WHERE module_name = ? AND response_type = ? AND status = 1
-                     ORDER BY id DESC LIMIT 1`,
-                    ['partner-charger', 'offline']
-                );
-                return resp.json({
-                    status        : 0,
-                    code          : 201,
-                    message       : [contentData?.content || 'Charger is offline.'],
-                    teamContactNo : contentData?.contact_no,
-                });
-            }
+            meter = meterGate.meter;
         }
 
-        try {
-            await callPartnerHardwareStart(charger_id, connector_id);
-        } catch (apiErr) {
-            console.error('partner start API failed', apiErr?.message || apiErr);
-            if (!mockIot) {
+        const skipHardwareStart = mockIot || isManualChargingMode(charger.charging_mode);
+        if (!skipHardwareStart) {
+            try {
+                await callPartnerHardwareStart(charger_id, connector_id);
+            } catch (apiErr) {
+                const status = apiErr?.response?.status;
+                const detail = apiErr?.response?.data;
+                console.error(
+                    'partner start API failed',
+                    { charger_id, connector_id, status, detail, message: apiErr?.message }
+                );
                 return resp.json({
                     status  : 0,
                     code    : 422,
@@ -531,31 +472,11 @@ export const partnerStopCharge = async (req, resp) => {
             [booking_id]
         );
 
-        const customer = await resolvePartnerCustomer(rider_id);
-        const invoice = customer
-            ? await maybeCreatePartnerInvoice({
-                rider_id,
-                customer,
-                booking_id,
-                charger_id        : chargingData.charger_id,
-                connector_id      : chargingData.connector_id,
-                charging_type,
-                unit_price,
-                total_consumption,
-                extra_minutes,
-                energy_amount,
-                extra_amount,
-                subtotal,
-            })
-            : null;
-
-        const href    = `partner_charger_booking/${booking_id}`;
-        const heading = 'Partner Charging Session Completed';
-        const desc    = 'Your charging session has been successfully completed.';
+        const href    = 'partner_charger_booking/' + booking_id;
+        const heading = 'Charging Session Completed';
+        const desc    = `Your charging session has been successfully completed.`;
         createNotification(heading, desc, 'Partner Charging Booking', 'Rider', 'Admin', '', rider_id, href);
-        if (chargingData.fcm_token) {
-            pushNotification(chargingData.fcm_token, heading, desc, 'RDRFCM', href);
-        }
+        pushNotification(chargingData.fcm_token, heading, desc, 'RDRFCM', href);
 
         return resp.json({
             status  : 1,
@@ -570,9 +491,6 @@ export const partnerStopCharge = async (req, resp) => {
                 energy_amount,
                 extra_amount,
                 subtotal,
-                requires_payment : invoice ? 1 : 0,
-                invoice_id       : invoice?.invoice_id || null,
-                total_amount     : invoice?.total_amount || 0,
             },
         });
     } catch (error) {
@@ -736,11 +654,10 @@ export const partnerChargeInvoices = async (req, resp) => {
         if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
 
         const offset = (page_no - 1) * limit;
+        const listColumns = await partnerInvoiceAppListSelect(formatDateTimeInQuery);
         const [invoiceData] = await db.execute(
             `SELECT SQL_CALC_FOUND_ROWS
-                invoice_id, invoice_status, booking_id, total_consumption,
-                charging_type, total_amount, station_name,
-                ${formatDateTimeInQuery(['created_at'])}
+                ${listColumns}
              FROM ${PARTNER_INVOICE_TABLE}
              WHERE rider_id = ?
              ORDER BY id DESC
@@ -772,15 +689,12 @@ export const partnerChargeInvoiceDetail = async (req, resp) => {
         });
         if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
 
+        const detailColumns = await partnerInvoiceAppDetailSelect(formatDateTimeInQuery);
         const invoiceData = await queryDB(
-            `SELECT
-                invoice_id, invoice_status, booking_id, customer_name, customer_email,
-                station_name, charger_id, connector_id, charging_type, unit_price,
-                total_consumption, energy_amount, over_time_min, extra_charge_per_min,
-                extra_charge_total, subtotal, vat, total_amount,
-                ${formatDateTimeInQuery(['created_at'])}
+            `SELECT ${detailColumns}
              FROM ${PARTNER_INVOICE_TABLE}
-             WHERE rider_id = ? AND invoice_id = ?`,
+             WHERE rider_id = ? AND invoice_id = ?
+             LIMIT 1`,
             [rider_id, invoice_id]
         );
 
@@ -788,7 +702,26 @@ export const partnerChargeInvoiceDetail = async (req, resp) => {
             return resp.json({ message: ['No invoice was found'], status: 0, code: 422, error: true });
         }
 
-        return resp.json({ status: 1, code: 200, message: ['Invoice Data'], data: invoiceData });
+        let sessions = [];
+        const monthLabel = String(invoiceData.billing_month || '').trim();
+        const parsed = moment(monthLabel, 'MMMM - YYYY', true);
+        if (parsed.isValid() && invoiceData.customer_id) {
+            const range = resolveBillingMonthRange(parsed.format('YYYY-MM-DD'));
+            if (range) {
+                sessions = await listSessionsForCustomerMonth(
+                    invoiceData.customer_id,
+                    range.startDate,
+                    range.endDate
+                );
+            }
+        }
+
+        return resp.json({
+            status  : 1,
+            code    : 200,
+            message : ['Invoice Data'],
+            data    : { ...invoiceData, sessions },
+        });
     } catch (error) {
         console.log('partnerChargeInvoiceDetail error', error);
         tryCatchErrorHandler(req.originalUrl, error, resp);

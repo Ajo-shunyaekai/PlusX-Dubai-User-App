@@ -20,7 +20,16 @@ import http from 'http';
 import cron from 'node-cron';
 import mqtt from 'mqtt';
 
-import { stripeWebhook, failedPODBooking, failedValetBooking, failedRSABooking, communityChargerCheckCron, communityChargerOngoingCheckCron } from './controller/TestController.js';
+import {
+    stripeWebhook,
+    failedPODBooking,
+    failedValetBooking,
+    failedRSABooking,
+    communityChargerCheckCron,
+    communityChargerOngoingCheckCron,
+    partnerChargerCheckCron,
+    partnerChargerOngoingCheckCron,
+} from './controller/TestController.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,12 +93,13 @@ cron.schedule('*/5 * * * *', async () => {
 
 cron.schedule('* * * * *', async () => {
     await communityChargerCheckCron();
+    await partnerChargerCheckCron();
     console.log('This runs every minute', new Date().toISOString());
 });
 
 cron.schedule('*/30 * * * *', async () => {
     await communityChargerOngoingCheckCron();
-     
+    await partnerChargerOngoingCheckCron();
     console.log('This runs every 30 minutes', new Date().toISOString());
 });
 

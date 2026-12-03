@@ -550,6 +550,18 @@ export const getTotalAmountFromService = async (booking_id, booking_type) => {
         total_amount = (data.total_amt) ? Math.round(data.total_amt) : 0.00;
 
         return {success: true, total_amount, data, message: 'Pod Amount fetched successfully'};
+    } else if (booking_type === 'PCI') {
+        const data = await queryDB(`
+            SELECT invoice_id, rider_id, total_amount, invoice_status
+            FROM partner_charger_invoice
+            WHERE invoice_id = ? AND invoice_status = 0
+            LIMIT 1
+        `, [booking_id]);
+
+        if (!data) return { success: false, message: 'No pending partner invoice was found.' };
+
+        total_amount = Number(data.total_amount) || 0;
+        return { success: true, total_amount, data, message: 'Partner charge invoice amount fetched successfully' };
     } else {
         return {success: false, total_amount,  message: 'Invalid Booking Id'}; 
     }

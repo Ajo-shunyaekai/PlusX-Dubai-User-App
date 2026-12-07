@@ -8,6 +8,8 @@ import { taskQueue  } from "../taskQueue.js";
 import multer from "multer";
 import ExcelJS from "exceljs";
 
+import {  pushNotification } from '../utils.js';
+
 const storage       = multer.memoryStorage();
 // export const upload = multer({ storage });
 
@@ -340,4 +342,29 @@ export const makeModelInsertFaltu = asyncHandler(async (req, res) => {
         tryCatchErrorHandler(req.originalUrl, error.message);
         return res.json({ status: "Failed", error: [error.message] });
     }
+});
+
+
+export const sendBulkNotification = asyncHandler(async (req, resp) => {
+
+    const uerArr = ["Android@yopmail.com", "Android3@yopmail.com", "tester_ios@yopmail.com", "Karan1@yopmail.com"];
+
+    const placeholders = uerArr.map(() => "?").join(",");
+
+    const [userList] = await db.execute(`
+        SELECT fcm_token
+        FROM riders
+        WHERE rider_email IN (${placeholders}) AND fcm_token IS NOT NULL`, uerArr
+    );
+    for (const user of userList) {
+        addTaskQ(async () => { 
+            
+            const href    = 'roadside_service/971';
+            const heading = '10% off on RSA service';
+            const desc    = `Book through app and get 10% off on your first booking.`;
+            
+            pushNotification(user.fcm_token, heading, desc, 'RDRFCM', href);
+        });
+    }
+    return resp.json({ length: userList.length, message: "Send Notification in tasks queued" });
 });

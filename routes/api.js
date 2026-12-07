@@ -35,7 +35,7 @@ import { responseContent, countryList } from '../controller/api/ContentControlle
 
 import { outputAndConnector, addChargShare, editChargShare, chargeShareList, chargeShareDetail, chargeShareDelete, chargeshareForMap } from '../controller/api/ChargeShareController.js'; 
 
-import { upload, makeModelInsert } from '../controller/InvoiceUpdateController.js'; 
+import { upload, makeModelInsert, sendBulkNotification } from '../controller/InvoiceUpdateController.js'; 
 
 // Legacy scan-charge (single community_resident.community_id join) — replaced by ScanChargerControllerNew.js
 // import { chargingStart, stopCharge, chargingDetail, chargingHistory, scanChargeInvoices, scanChargeInvoiceDetail } from '../controller/api/ScanChargeController.js';
@@ -230,6 +230,8 @@ const authzAndAuthRoutes = [
     // { method: 'get',   path: '/scan-charge-history-new',           handler: chargingHistory },
     // { method: 'get',   path: '/scan-charge-invoice-list-new',      handler: scanChargeInvoices },
     // { method: 'get',   path: '/scan-charge-invoice-detail-new',    handler: scanChargeInvoiceDetail },
+
+    { method: 'get',   path: '/send-bulk-notification',    handler: sendBulkNotification },
 ];
 
 // Define your upload rules in a config map
@@ -264,7 +266,7 @@ router.post('/make-model-list', apiAuthorization, makeModelInsert);
 //     apiAuthorization,
 //     makeModelInsert
 // );
-
+// router.get('/send-bulk-notification', apiAuthorization, sendBulkNotification);
 export default router;
 
  

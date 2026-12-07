@@ -31,7 +31,7 @@ export const isManualChargingMode = (mode) => String(mode || '').trim().toLowerC
 
 /**
  * Online gate for start-partner-charge (aligned with community_chargers + INTERVAL 5 MINUTE).
- * Manual chargers may start with the last cumulative energy when telemetry is briefly stale.
+ * Manual chargers do not depend on IoT telemetry: use the last reading, or 0 kWh when none exists.
  */
 export const resolveMeterForPartnerStart = async (charger_id, connector_id, chargerRow) => {
     const fresh = await freshMeterSample(charger_id, connector_id);
@@ -41,8 +41,14 @@ export const resolveMeterForPartnerStart = async (charger_id, connector_id, char
 
     const latest = await latestMeterSample(charger_id, connector_id);
 
-    if (isManualChargingMode(chargerRow?.charging_mode) && latest?.created_at) {
-        return { ok: true, meter: latest, stale_meter: true };
+    if (isManualChargingMode(chargerRow?.charging_mode)) {
+        return {
+            ok    : true,
+            meter : latest?.created_at
+                ? latest
+                : { energy: 0, power: null, created_at: null },
+            stale_meter : Boolean(latest?.created_at),
+        };
     }
 
     const maxAge = meterMaxAgeMinutes();

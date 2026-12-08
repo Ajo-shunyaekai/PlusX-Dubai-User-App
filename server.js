@@ -30,6 +30,7 @@ import {
     partnerChargerCheckCron,
     partnerChargerOngoingCheckCron,
 } from './controller/TestController.js';
+import { assignPartnerSessionIds } from './controller/api/partnerChargerSessionId.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -115,6 +116,12 @@ export const io = new Server(server, {
 server.listen(PORT, () => {
     console.log(`Server is running on http://localhost:${PORT}`);
 });
+
+const runPartnerSessionIds = () => {
+    assignPartnerSessionIds().catch((err) => console.error('assignPartnerSessionIds', err));
+};
+runPartnerSessionIds();
+setInterval(runPartnerSessionIds, 2000);
 
 
 // MQTT Code

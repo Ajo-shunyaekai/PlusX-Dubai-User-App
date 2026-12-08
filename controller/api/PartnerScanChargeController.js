@@ -17,14 +17,6 @@ import {
     resolvePartnerCustomer,
     assertChargerAssignedToCustomer,
 } from './partnerChargerUtils.js';
-import {
-    isPartnerChargeMockIot,
-    ensureMockMeterBaseline,
-    mockIotOnSessionStart,
-    mockIotOnSessionStop,
-    nextIotSessionId,
-    recordPartnerChargeHistory,
-} from './partnerChargerMockIot.js';
 import { resolveBillingMonthRange, listSessionsForCustomerMonth } from './partnerChargerBilling.js';
 import {
     partnerInvoiceAppDetailSelect,
@@ -32,19 +24,124 @@ import {
 } from './partnerChargerInvoiceDb.js';
 import {
     latestMeterSample,
-    resolveMeterForPartnerStart,
     partnerChargerOfflineContent,
-    isManualChargingMode,
 } from './partnerChargerMeter.js';
+import { assignPartnerSessionIds } from './partnerChargerSessionId.js';
 
-const callPartnerHardwareStart = async (charger_id, connector_id) => {
-    const base = (process.env.PARTNER_CHARGE_API_BASE_URL || 'https://someplusxurl.com').replace(/\/$/, '');
-    const apiKey = process.env.PARTNER_CHARGE_API_KEY || 'afyFEDvPiQdZVNKAQkLEGFkr860zat0';
-    const url = `${base}/start/${encodeURIComponent(charger_id)}/${encodeURIComponent(connector_id)}`;
-    await axios.post(url, {}, {
-        headers: { 'X-API-Key': apiKey },
-        timeout: 15000,
+const callPartnerHardware = async (action, charger_id, connector_id) => {
+    const base = String(process.env.PARTNER_CHARGE_API_BASE_URL || '').trim().replace(/\/$/, '');
+    const apiKey = String(process.env.PARTNER_CHARGE_API_KEY || '').trim();
+    if (!base || !apiKey) {
+        return { ok: false, error: 'config' };
+    }
+
+    const url = `${base}/${action}/${encodeURIComponent(charger_id)}/${encodeURIComponent(connector_id)}`;
+    try {
+        const response = await axios.post(url, undefined, {
+            headers: { 'X-API-Key': apiKey },
+            timeout: 15000,
+            validateStatus: () => true,
+        });
+        const data = response.data && typeof response.data === 'object' ? response.data : {};
+        return {
+            ok         : true,
+            httpStatus : response.status,
+            status     : data.status || '',
+            error      : data.error || '',
+        };
+    } catch (err) {
+        console.error(`partner ${action} API failed`, {
+            charger_id,
+            connector_id,
+            message: err?.message,
+        });
+        return { ok: false, error: 'network' };
+    }
+};
+
+const startCommandResult = (result) => {
+    if (!result.ok && result.error === 'config') {
+        return { accepted: false, code: 422, message: 'Charger control API is not configured.' };
+    }
+    if (!result.ok) {
+        return { accepted: false, code: 422, message: 'Unable to start charging on the charger. Please try again.' };
+    }
+    if (result.httpStatus === 401 || result.error === 'unauthorized') {
+        return { accepted: false, code: 401, message: 'Charger authorization failed.' };
+    }
+    if (result.httpStatus === 404 || result.error === 'offline') {
+        return { accepted: false, code: 201, message: 'Charger is offline.' };
+    }
+    if (result.status === 'Accepted') return { accepted: true };
+    if (result.status === 'Rejected') {
+        return {
+            accepted : false,
+            code     : 422,
+            message  : 'Charger refused the start command. Make sure the vehicle is plugged in.',
+        };
+    }
+    return { accepted: false, code: 422, message: 'Unable to start charging on the charger. Please try again.' };
+};
+
+const stopCommandResult = (result) => {
+    if (!result.ok && result.error === 'config') {
+        return { close: false, code: 422, message: 'Charger control API is not configured.' };
+    }
+    if (!result.ok) {
+        return { close: false, code: 422, message: 'Unable to stop charging on the charger. Please try again.' };
+    }
+    if (result.httpStatus === 401 || result.error === 'unauthorized') {
+        return { close: false, code: 401, message: 'Charger authorization failed.' };
+    }
+    if (result.status === 'Rejected') {
+        return { close: false, code: 422, message: 'Charger refused the stop command.' };
+    }
+    if (result.status === 'Accepted') return { close: true };
+    if (result.httpStatus === 404 || String(result.error).toLowerCase().includes('offline')) {
+        return { close: true };
+    }
+    return { close: false, code: 422, message: 'Unable to stop charging on the charger. Please try again.' };
+};
+
+const replyHardwareFailure = async (resp, outcome) => {
+    if (outcome.code === 201) {
+        const contentData = await partnerChargerOfflineContent();
+        if (contentData?.content) {
+            return resp.json({
+                status        : 0,
+                code          : 201,
+                message       : [contentData.content],
+                teamContactNo : contentData.contact_no,
+            });
+        }
+    }
+    return resp.json({
+        status  : 0,
+        code    : outcome.code,
+        message : [outcome.message],
+        error   : true,
     });
+};
+
+/** Latest open OCPP charge on this connector that is not already linked to another booking. */
+const unlinkedOpenChargeSessionId = async (charger_id, connector_id, booking_id) => {
+    const row = await queryDB(
+        `SELECT h.session_id
+         FROM partner_charger_session_history h
+         WHERE h.charger_id = ? AND h.connector_id = ?
+           AND h.session_id <> ''
+           AND h.status IN ('Preparing', 'Charging', 'SuspendedEV', 'SuspendedEVSE', 'Faulted')
+           AND NOT EXISTS (
+                SELECT 1 FROM ${PARTNER_SESSION_TABLE} s
+                WHERE s.charger_id = h.charger_id
+                  AND s.source_session_id = h.session_id
+                  AND s.booking_id <> ?
+           )
+         ORDER BY h.id DESC
+         LIMIT 1`,
+        [charger_id, connector_id, booking_id]
+    );
+    return row?.session_id || null;
 };
 
 const buildCustomerSnapshot = (customer, charger) => ({
@@ -278,52 +375,15 @@ export const partnerChargingStart = async (req, resp) => {
             });
         }
 
-        const mockIot = isPartnerChargeMockIot();
-        let meter;
-        if (mockIot) {
-            meter = await ensureMockMeterBaseline(charger_id, connector_id);
-        } else {
-            const meterGate = await resolveMeterForPartnerStart(charger_id, connector_id, charger);
-            if (!meterGate.ok) {
-                const contentData = await partnerChargerOfflineContent();
-                if (contentData?.content) {
-                    return resp.json({
-                        status          : 0,
-                        code            : 201,
-                        message         : [contentData.content],
-                        teamContactNo   : contentData.contact_no,
-                    });
-                }
-                const hasHistory = Boolean(meterGate.meter?.created_at);
-                return resp.json({
-                    message : [hasHistory
-                        ? 'Charger is offline.'
-                        : 'Charger is offline or not sending meter data. Please try again later.'],
-                    status  : 0,
-                    code    : 201,
-                });
-            }
-            meter = meterGate.meter;
+        const meter = await latestMeterSample(charger_id, connector_id);
+        if (meter?.energy === undefined || meter?.energy === null) {
+            return replyHardwareFailure(resp, {
+                code    : 201,
+                message : 'Charger is offline or not sending meter data. Please try again later.',
+            });
         }
-
-        const skipHardwareStart = mockIot || isManualChargingMode(charger.charging_mode);
-        if (!skipHardwareStart) {
-            try {
-                await callPartnerHardwareStart(charger_id, connector_id);
-            } catch (apiErr) {
-                const status = apiErr?.response?.status;
-                const detail = apiErr?.response?.data;
-                console.error(
-                    'partner start API failed',
-                    { charger_id, connector_id, status, detail, message: apiErr?.message }
-                );
-                return resp.json({
-                    status  : 0,
-                    code    : 422,
-                    message : ['Unable to start charging on the charger. Please try again.'],
-                });
-            }
-        }
+        const started = startCommandResult(await callPartnerHardware('start', charger_id, connector_id));
+        if (!started.accepted) return replyHardwareFailure(resp, started);
 
         const start_time = moment().tz('Asia/Dubai').format('YYYY-MM-DD HH:mm:ss');
         const customer_data = buildCustomerSnapshot(customer, charger);
@@ -358,38 +418,12 @@ export const partnerChargingStart = async (req, resp) => {
             );
         }
 
-        const manualHistory = !mockIot && isManualChargingMode(charger.charging_mode);
-        if (mockIot || manualHistory) {
-            const start_kwh = parseFloat(meter?.energy || 0);
-            const iot_session_id = await nextIotSessionId(charger_id);
-            if (mockIot) {
-                await mockIotOnSessionStart({
-                    charger_id,
-                    connector_id,
-                    iot_session_id,
-                    start_kwh,
-                });
-            } else {
-                await recordPartnerChargeHistory({
-                    charger_id,
-                    connector_id,
-                    session_id : iot_session_id,
-                    status     : 'charging',
-                    energy     : start_kwh,
-                    power      : meter?.power ?? null,
-                });
-            }
+        await assignPartnerSessionIds();
+        const source_session_id = await unlinkedOpenChargeSessionId(charger_id, connector_id, booking_id);
+        if (source_session_id) {
             await updateRecord(
                 PARTNER_SESSION_TABLE,
-                {
-                    customer_data: {
-                        ...customer_data,
-                        iot_session_id,
-                        mock_iot: mockIot,
-                    },
-                    start_kwh,
-                    source_session_id: iot_session_id,
-                },
+                { source_session_id },
                 ['booking_id'],
                 [booking_id]
             );
@@ -402,7 +436,6 @@ export const partnerChargingStart = async (req, resp) => {
             charging_type,
             unit_price  : charging_type === 'Paid' ? charger.unit_price : null,
             station_id  : customer.station_id,
-            mock_iot    : mockIot ? 1 : 0,
             status      : 1,
             code        : 200,
             message     : ['Charging started successfully, you can track real-time speed on the app.'],
@@ -439,35 +472,13 @@ export const partnerStopCharge = async (req, resp) => {
             ? JSON.parse(chargingData.customer_data)
             : (chargingData.customer_data || {});
 
-        const chargerMode = await queryDB(
-            `SELECT charging_mode FROM partner_chargers WHERE charger_id = ? LIMIT 1`,
-            [chargingData.charger_id]
-        );
-        const manualHistory = !isPartnerChargeMockIot()
-            && isManualChargingMode(chargerMode?.charging_mode || customer_data_parsed.charging_mode);
-
-        if (isPartnerChargeMockIot()) {
-            const iot_session_id = customer_data_parsed.iot_session_id
-                || await nextIotSessionId(chargingData.charger_id);
-            await mockIotOnSessionStop({
-                charger_id   : chargingData.charger_id,
-                connector_id : chargingData.connector_id,
-                iot_session_id,
-                start_kwh    : chargingData.start_kwh,
-            });
-        } else if (manualHistory) {
-            const iot_session_id = customer_data_parsed.iot_session_id
-                || await nextIotSessionId(chargingData.charger_id);
-            const meterNow = await latestMeterSample(chargingData.charger_id, chargingData.connector_id);
-            await recordPartnerChargeHistory({
-                charger_id   : chargingData.charger_id,
-                connector_id : chargingData.connector_id,
-                session_id   : iot_session_id,
-                status       : 'completed',
-                energy       : parseFloat(meterNow?.energy ?? chargingData.start_kwh ?? 0),
-                power        : meterNow?.power ?? null,
-            });
-        }
+        await assignPartnerSessionIds();
+        const stopped = stopCommandResult(await callPartnerHardware(
+            'stop',
+            chargingData.charger_id,
+            chargingData.connector_id
+        ));
+        if (!stopped.close) return replyHardwareFailure(resp, stopped);
 
         const meter = await latestMeterSample(chargingData.charger_id, chargingData.connector_id);
         const currentReading = parseFloat(meter?.energy || 0);
@@ -491,19 +502,28 @@ export const partnerStopCharge = async (req, resp) => {
             customer_data.extra_charge_per_min_aed
         );
 
+        const source_session_id = await unlinkedOpenChargeSessionId(
+            chargingData.charger_id,
+            chargingData.connector_id,
+            booking_id
+        );
+
+        const sessionUpdate = {
+            total_consumption,
+            total_duration    : diffInMinutes,
+            extra_minutes,
+            end_time          : moment(end_time).format('YYYY-MM-DD HH:mm:ss'),
+            end_kwh           : currentReading,
+            energy_amount,
+            extra_amount,
+            subtotal,
+            status            : 'C',
+        };
+        if (source_session_id) sessionUpdate.source_session_id = source_session_id;
+
         await updateRecord(
             PARTNER_SESSION_TABLE,
-            {
-                total_consumption,
-                total_duration    : diffInMinutes,
-                extra_minutes,
-                end_time          : moment(end_time).format('YYYY-MM-DD HH:mm:ss'),
-                end_kwh           : currentReading,
-                energy_amount,
-                extra_amount,
-                subtotal,
-                status            : 'C',
-            },
+            sessionUpdate,
             ['booking_id'],
             [booking_id]
         );

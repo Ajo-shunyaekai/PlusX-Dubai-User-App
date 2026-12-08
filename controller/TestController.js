@@ -16,8 +16,6 @@ dotenv.config();
 import { tryCatchErrorHandler } from "../middleware/errorHandler.js";
 import client, { io } from '../server.js'; // client: MQTT relay OFF for scan-charge cron
 import { PARTNER_SESSION_TABLE } from './api/partnerChargerUtils.js';
-import { mockIotOnSessionStop, nextIotSessionId, recordPartnerChargeHistory } from './api/partnerChargerMockIot.js';
-import { isManualChargingMode } from './api/partnerChargerMeter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -703,58 +701,48 @@ const partnerCronSessionAmounts = (
 };
 
 /**
- * Partner scan charge — same cron backup as communityChargerCheckCron (minute tick).
- * Auto-completes stale low-energy sessions and notifies the rider.
+ * Partner scan charge — minute backup.
+ * Closes a booking once the charger itself reports Available or Finishing,
+ * using the latest gateway meter reading.
  */
 export const partnerChargerCheckCron = async () => {
     try {
         const [rows] = await db.execute(`
             SELECT
                 b.booking_id, b.charger_id, b.connector_id, b.start_kwh, b.start_time,
-                b.rider_id, b.customer_data, pc.charging_mode,
+                b.rider_id, b.customer_data,
                 (
                     SELECT pch.energy
                     FROM partner_charger_data_history pch
                     WHERE pch.charger_id = b.charger_id AND pch.connector_id = b.connector_id
-                    ORDER BY pch.created_at DESC
+                      AND pch.created_at = '0000-00-00 00:00:00'
+                    ORDER BY pch.id DESC
                     LIMIT 1
                 ) AS current_energy,
+                (
+                    SELECT h.status
+                    FROM partner_charger_session_history h
+                    WHERE h.charger_id = b.charger_id AND h.connector_id = b.connector_id
+                      AND h.status IN (
+                        'Available', 'Preparing', 'Charging', 'SuspendedEV',
+                        'SuspendedEVSE', 'Faulted', 'Finishing'
+                      )
+                    ORDER BY h.id DESC
+                    LIMIT 1
+                ) AS charger_status,
                 rd.fcm_token
             FROM ${PARTNER_SESSION_TABLE} b
             LEFT JOIN riders AS rd ON rd.rider_id = b.rider_id
-            LEFT JOIN partner_chargers AS pc ON pc.charger_id = b.charger_id
             WHERE b.status = 'S' AND b.created_at <= NOW() - INTERVAL 1 MINUTE
-            HAVING current_energy < 1
+            HAVING charger_status IN ('Available', 'Finishing')
         `);
 
         for (const row of rows) {
             addTaskQ(async () => {
-                let currentReading = parseFloat(row.current_energy) || 0;
+                const currentReading = parseFloat(row.current_energy) || 0;
                 const customer_data = typeof row.customer_data === 'string'
                     ? JSON.parse(row.customer_data)
                     : (row.customer_data || {});
-
-                if (customer_data.mock_iot) {
-                    const iot_session_id = customer_data.iot_session_id
-                        || await nextIotSessionId(row.charger_id);
-                    const end_kwh = await mockIotOnSessionStop({
-                        charger_id   : row.charger_id,
-                        connector_id : row.connector_id,
-                        iot_session_id,
-                        start_kwh    : row.start_kwh,
-                    });
-                    currentReading = parseFloat(end_kwh) || currentReading;
-                } else if (isManualChargingMode(row.charging_mode)) {
-                    const iot_session_id = customer_data.iot_session_id
-                        || await nextIotSessionId(row.charger_id);
-                    await recordPartnerChargeHistory({
-                        charger_id   : row.charger_id,
-                        connector_id : row.connector_id,
-                        session_id   : iot_session_id,
-                        status       : 'completed',
-                        energy       : currentReading,
-                    });
-                }
 
                 const startKwh = parseFloat(row.start_kwh) || 0;
                 const totalConsumption = parseFloat((currentReading - startKwh).toFixed(4));

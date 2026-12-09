@@ -1,5 +1,6 @@
 import db from "../config/db.js";
 import { mergeParam } from "../utils.js";
+import logger from "../logger.js";
 
 export const apiAuthentication = async (req, resp, next) => {
   try{
@@ -23,6 +24,14 @@ export const apiAuthentication = async (req, resp, next) => {
   
     next();
   } catch (error) {
-    return resp.status(500).json({message: 'Internal Server Error',code: 500,data: {},status: 0,});
+    logger.error(
+      `[apiAuthentication] ${req.originalUrl || req.url} | ${error?.message || error}${error?.stack ? `\n${error.stack}` : ''}`
+    );
+    return resp.status(500).json({
+      message: 'Unable to verify your session. Please try again.',
+      code: 500,
+      data: {},
+      status: 0,
+    });
   }
 };

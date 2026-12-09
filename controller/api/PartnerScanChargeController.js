@@ -10,6 +10,7 @@ import validateFields from '../../validation.js';
 import { insertRecord, queryDB, updateRecord } from '../../dbUtils.js';
 import { mergeParam, formatDateTimeInQuery, createNotification, pushNotification } from '../../utils.js';
 import { tryCatchErrorHandler } from '../../middleware/errorHandler.js';
+import logger from '../../logger.js';
 import {
     PARTNER_SESSION_TABLE,
     PARTNER_INVOICE_TABLE,
@@ -26,7 +27,18 @@ import {
     latestMeterSample,
     partnerChargerOfflineContent,
 } from './partnerChargerMeter.js';
-import { assignPartnerSessionIds } from './partnerChargerSessionId.js';
+import { assignPartnerSessionIds, sessionIdForBooking } from './partnerChargerSessionId.js';
+
+const logChargeError = (action, error, context = {}) => {
+    const detail = error instanceof Error
+        ? `${error.message}${error.stack ? `\n${error.stack}` : ''}`
+        : String(error ?? 'Unknown error');
+    const ctx = Object.entries(context)
+        .filter(([, value]) => value !== undefined && value !== null && value !== '')
+        .map(([key, value]) => `${key}=${value}`)
+        .join(' ');
+    logger.error(`[${action}]${ctx ? ` ${ctx} | ` : ' '}${detail}`);
+};
 
 const callPartnerHardware = async (action, charger_id, connector_id) => {
     const base = String(process.env.PARTNER_CHARGE_API_BASE_URL || '').trim().replace(/\/$/, '');
@@ -50,12 +62,8 @@ const callPartnerHardware = async (action, charger_id, connector_id) => {
             error      : data.error || '',
         };
     } catch (err) {
-        console.error(`partner ${action} API failed`, {
-            charger_id,
-            connector_id,
-            message: err?.message,
-        });
-        return { ok: false, error: 'network' };
+        logChargeError(`partner-charger-${action}`, err, { charger_id, connector_id, url });
+        return { ok: false, error: 'network', detail: err?.message || 'network error' };
     }
 };
 
@@ -121,27 +129,6 @@ const replyHardwareFailure = async (resp, outcome) => {
         message : [outcome.message],
         error   : true,
     });
-};
-
-/** Latest open OCPP charge on this connector that is not already linked to another booking. */
-const unlinkedOpenChargeSessionId = async (charger_id, connector_id, booking_id) => {
-    const row = await queryDB(
-        `SELECT h.session_id
-         FROM partner_charger_session_history h
-         WHERE h.charger_id = ? AND h.connector_id = ?
-           AND h.session_id <> ''
-           AND h.status IN ('Preparing', 'Charging', 'SuspendedEV', 'SuspendedEVSE', 'Faulted')
-           AND NOT EXISTS (
-                SELECT 1 FROM ${PARTNER_SESSION_TABLE} s
-                WHERE s.charger_id = h.charger_id
-                  AND s.source_session_id = h.session_id
-                  AND s.booking_id <> ?
-           )
-         ORDER BY h.id DESC
-         LIMIT 1`,
-        [charger_id, connector_id, booking_id]
-    );
-    return row?.session_id || null;
 };
 
 const buildCustomerSnapshot = (customer, charger) => ({
@@ -382,8 +369,19 @@ export const partnerChargingStart = async (req, resp) => {
                 message : 'Charger is offline or not sending meter data. Please try again later.',
             });
         }
-        const started = startCommandResult(await callPartnerHardware('start', charger_id, connector_id));
-        if (!started.accepted) return replyHardwareFailure(resp, started);
+        const hardware = await callPartnerHardware('start', charger_id, connector_id);
+        const started = startCommandResult(hardware);
+        if (!started.accepted) {
+            logChargeError('partnerChargingStart', started.message, {
+                rider_id,
+                charger_id,
+                connector_id,
+                httpStatus   : hardware.httpStatus,
+                chargerStatus: hardware.status,
+                chargerError : hardware.error || hardware.detail,
+            });
+            return replyHardwareFailure(resp, started);
+        }
 
         const start_time = moment().tz('Asia/Dubai').format('YYYY-MM-DD HH:mm:ss');
         const customer_data = buildCustomerSnapshot(customer, charger);
@@ -403,6 +401,9 @@ export const partnerChargingStart = async (req, resp) => {
         );
 
         if (!insert?.insertId) {
+            logChargeError('partnerChargingStart', 'Session insert returned no id', {
+                rider_id, charger_id, connector_id,
+            });
             return resp.json({ status: 0, message: 'Failed to Start Charge! Please try again after some time.' });
         }
 
@@ -418,8 +419,14 @@ export const partnerChargingStart = async (req, resp) => {
             );
         }
 
-        await assignPartnerSessionIds();
-        const source_session_id = await unlinkedOpenChargeSessionId(charger_id, connector_id, booking_id);
+        try {
+            await assignPartnerSessionIds();
+        } catch (sessionErr) {
+            logChargeError('partnerChargingStart session id', sessionErr, {
+                rider_id, charger_id, connector_id, booking_id,
+            });
+        }
+        const source_session_id = await sessionIdForBooking(charger_id, connector_id, booking_id);
         if (source_session_id) {
             await updateRecord(
                 PARTNER_SESSION_TABLE,
@@ -441,8 +448,20 @@ export const partnerChargingStart = async (req, resp) => {
             message     : ['Charging started successfully, you can track real-time speed on the app.'],
         });
     } catch (error) {
-        console.log('partnerChargingStart error', error);
-        tryCatchErrorHandler(req.originalUrl, error, resp);
+        const params = mergeParam(req);
+        logChargeError('partnerChargingStart', error, {
+            rider_id     : params?.rider_id,
+            charger_id   : params?.charger_id,
+            connector_id : params?.connector_id,
+        });
+        if (!resp.headersSent) {
+            return resp.json({
+                status  : 0,
+                code    : 500,
+                error   : true,
+                message : ['Unable to start charging. Please try again.'],
+            });
+        }
     }
 };
 
@@ -472,13 +491,29 @@ export const partnerStopCharge = async (req, resp) => {
             ? JSON.parse(chargingData.customer_data)
             : (chargingData.customer_data || {});
 
-        await assignPartnerSessionIds();
-        const stopped = stopCommandResult(await callPartnerHardware(
+        try {
+            await assignPartnerSessionIds();
+        } catch (sessionErr) {
+            logChargeError('partnerStopCharge session id', sessionErr, { rider_id, booking_id });
+        }
+        const hardware = await callPartnerHardware(
             'stop',
             chargingData.charger_id,
             chargingData.connector_id
-        ));
-        if (!stopped.close) return replyHardwareFailure(resp, stopped);
+        );
+        const stopped = stopCommandResult(hardware);
+        if (!stopped.close) {
+            logChargeError('partnerStopCharge', stopped.message, {
+                rider_id,
+                booking_id,
+                charger_id    : chargingData.charger_id,
+                connector_id  : chargingData.connector_id,
+                httpStatus    : hardware.httpStatus,
+                chargerStatus : hardware.status,
+                chargerError  : hardware.error || hardware.detail,
+            });
+            return replyHardwareFailure(resp, stopped);
+        }
 
         const meter = await latestMeterSample(chargingData.charger_id, chargingData.connector_id);
         const currentReading = parseFloat(meter?.energy || 0);
@@ -502,7 +537,7 @@ export const partnerStopCharge = async (req, resp) => {
             customer_data.extra_charge_per_min_aed
         );
 
-        const source_session_id = await unlinkedOpenChargeSessionId(
+        const source_session_id = await sessionIdForBooking(
             chargingData.charger_id,
             chargingData.connector_id,
             booking_id
@@ -550,8 +585,19 @@ export const partnerStopCharge = async (req, resp) => {
             },
         });
     } catch (error) {
-        console.log('partnerStopCharge error', error);
-        tryCatchErrorHandler(req.originalUrl, error, resp);
+        const params = mergeParam(req);
+        logChargeError('partnerStopCharge', error, {
+            rider_id   : params?.rider_id,
+            booking_id : params?.booking_id,
+        });
+        if (!resp.headersSent) {
+            return resp.json({
+                status  : 0,
+                code    : 500,
+                error   : true,
+                message : ['Unable to stop charging. Please try again.'],
+            });
+        }
     }
 };
 

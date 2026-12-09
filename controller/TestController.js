@@ -715,7 +715,6 @@ export const partnerChargerCheckCron = async () => {
                     SELECT pch.energy
                     FROM partner_charger_data_history pch
                     WHERE pch.charger_id = b.charger_id AND pch.connector_id = b.connector_id
-                      AND pch.created_at = '0000-00-00 00:00:00'
                     ORDER BY pch.id DESC
                     LIMIT 1
                 ) AS current_energy,

@@ -8,7 +8,7 @@ import moment from 'moment-timezone';
 import db from '../../config/db.js';
 import validateFields from '../../validation.js';
 import { insertRecord, queryDB, updateRecord } from '../../dbUtils.js';
-import { mergeParam, formatDateTimeInQuery, createNotification, pushNotification } from '../../utils.js';
+import { mergeParam, formatDateTimeInQuery } from '../../utils.js';
 import { tryCatchErrorHandler } from '../../middleware/errorHandler.js';
 import logger from '../../logger.js';
 import {
@@ -28,6 +28,20 @@ import {
     partnerChargerOfflineContent,
 } from './partnerChargerMeter.js';
 import { assignPartnerSessionIds, sessionIdForBooking } from './partnerChargerSessionId.js';
+import { ensurePartnerChargeSchema } from './partnerChargerSchema.js';
+import { calculateEnergy, cardRuleForCharger, sessionTotal } from './partnerChargerPricing.js';
+import {
+    cancelEnergyHold,
+    confirmHoldForStart,
+    createPartnerHoldIntent,
+    loadRiderForPayment,
+    rememberCard,
+} from './partnerChargerPayment.js';
+import {
+    finalizePartnerSession,
+    freezeEnergyOnStop,
+    previewOverstay,
+} from './partnerChargerSettlement.js';
 
 const logChargeError = (action, error, context = {}) => {
     const detail = error instanceof Error
@@ -131,28 +145,29 @@ const replyHardwareFailure = async (resp, outcome) => {
     });
 };
 
-const buildCustomerSnapshot = (customer, charger) => ({
-    customer_id                  : customer.customer_id,
-    customer_name                : customer.customer_name,
-    customer_email               : customer.email,
-    station_id                   : customer.station_id,
-    station_name                 : customer.station_name,
-    monthly_session_allocation   : customer.monthly_session_allocation,
-    allocated_time_minutes       : customer.allocated_time_minutes,
-    kwh_allocation_per_month     : customer.kwh_allocation_per_month,
-    extra_charge_per_min_aed     : customer.extra_charge_per_min_aed,
-    charging_type                : charger.charging_type,
-    unit_price                   : charger.unit_price,
-    charging_mode                : charger.charging_mode,
+const buildSessionSnapshot = (customer, rider, charger) => ({
+    customer_id                : customer?.customer_id || null,
+    customer_name              : customer?.customer_name || rider?.rider_name || '',
+    customer_email             : customer?.email || rider?.rider_email || '',
+    station_id                 : charger.station_id || customer?.station_id || null,
+    station_name               : charger.station_name || customer?.station_name || '',
+    monthly_session_allocation : customer?.monthly_session_allocation || 0,
+    allocated_time_minutes     : customer?.allocated_time_minutes || 0,
+    kwh_allocation_per_month   : customer?.kwh_allocation_per_month || 0,
+    charging_type              : charger.charging_type,
+    unit_price                 : charger.unit_price,
+    charging_mode              : charger.charging_mode,
+    overstay_charge_per_min    : Number(charger.overstay_charge_per_min) || 0,
+    overstay_starts_in         : Number(charger.overstay_starts_in) || 0,
+    is_partner_customer        : customer ? 1 : 0,
 });
 
-const computeSessionAmounts = (charging_type, unit_price, total_consumption, extra_minutes, extra_charge_per_min) => {
-    const energy_amount = charging_type === 'Paid'
-        ? parseFloat((total_consumption * (parseFloat(unit_price) || 0)).toFixed(4))
-        : 0;
-    const extra_amount = parseFloat((extra_minutes * (parseFloat(extra_charge_per_min) || 0)).toFixed(4));
-    const subtotal = parseFloat((energy_amount + extra_amount).toFixed(4));
-    return { energy_amount, extra_amount, subtotal };
+const parseSnapshot = (value) => {
+    if (!value) return {};
+    if (typeof value === 'string') {
+        try { return JSON.parse(value); } catch { return {}; }
+    }
+    return value;
 };
 
 /** GET /partner-charge-profile */
@@ -235,6 +250,7 @@ export const partnerChargeProfile = async (req, resp) => {
 
 /** POST /start-partner-charge — Body: rider_id, charger_id, connector_id */
 export const partnerChargingStart = async (req, resp) => {
+    let paymentIntentToCancel = null;
     try {
         const { rider_id, charger_id, connector_id: rawConnector } = mergeParam(req);
         const connector_id = Math.max(1, parseInt(rawConnector, 10) || 1);
@@ -245,31 +261,22 @@ export const partnerChargingStart = async (req, resp) => {
         });
         if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
 
-        const customer = await resolvePartnerCustomer(rider_id);
-        if (!customer) {
-            return resp.json({
-                message : ['You are not registered as a partner charging customer.'],
-                status  : 0,
-                code    : 422,
-                error   : true,
-            });
-        }
+        await ensurePartnerChargeSchema();
 
-        const assigned = await assertChargerAssignedToCustomer(customer.customer_id, charger_id);
-        if (!assigned) {
-            return resp.json({
-                message : ['This charger is not assigned to your account.'],
-                status  : 0,
-                code    : 422,
-                error   : true,
-            });
+        const customer = await resolvePartnerCustomer(rider_id);
+        const rider = await loadRiderForPayment(rider_id);
+        if (!rider) {
+            return resp.json({ message: ['Rider not found.'], status: 0, code: 422, error: true });
         }
 
         const charger = await queryDB(
-            `SELECT charger_id, charging_type, unit_price, connector_count,
-                    charger_status, charging_mode, status
-             FROM partner_chargers
-             WHERE charger_id = ? AND status = 1
+            `SELECT pc.charger_id, pc.station_id, pc.charging_type, pc.unit_price, pc.connector_count,
+                    pc.charger_status, pc.charging_mode, pc.status,
+                    pc.overstay_charge_per_min, pc.overstay_starts_in,
+                    ps.station_name
+             FROM partner_chargers pc
+             LEFT JOIN partner_charging_stations ps ON ps.station_id = pc.station_id AND ps.status = 1
+             WHERE pc.charger_id = ? AND pc.status = 1
              LIMIT 1`,
             [charger_id]
         );
@@ -302,16 +309,28 @@ export const partnerChargingStart = async (req, resp) => {
             });
         }
 
+        if (customer) {
+            const assigned = await assertChargerAssignedToCustomer(customer.customer_id, charger_id);
+            if (!assigned) {
+                return resp.json({
+                    message : ['This charger is not assigned to your account.'],
+                    status  : 0,
+                    code    : 422,
+                    error   : true,
+                });
+            }
+        }
+
         const { startDate, endDate } = getPartnerMonthRange();
         const sessionChecks = await queryDB(
             `SELECT
-                (SELECT COUNT(*) FROM ${PARTNER_SESSION_TABLE} WHERE rider_id = ? AND status = 'S') AS active_session,
+                (SELECT COUNT(*) FROM ${PARTNER_SESSION_TABLE} WHERE rider_id = ? AND status IN ('S', 'O')) AS active_session,
                 (SELECT COUNT(*) FROM ${PARTNER_SESSION_TABLE}
                  WHERE rider_id = ? AND created_at BETWEEN ? AND ? AND status <> 'F') AS total_session,
                 (SELECT COUNT(*) FROM ${PARTNER_SESSION_TABLE}
-                 WHERE charger_id = ? AND connector_id = ? AND status = 'S') AS connector_busy,
+                 WHERE charger_id = ? AND connector_id = ? AND status IN ('S', 'O')) AS connector_busy,
                 (SELECT COALESCE(SUM(total_consumption), 0) FROM ${PARTNER_SESSION_TABLE}
-                 WHERE rider_id = ? AND created_at BETWEEN ? AND ? AND status IN ('C', 'S')) AS used_kwh,
+                 WHERE rider_id = ? AND created_at BETWEEN ? AND ? AND status IN ('C', 'S', 'O')) AS used_kwh,
                 (SELECT COALESCE(SUM(total_duration), 0) FROM ${PARTNER_SESSION_TABLE}
                  WHERE rider_id = ? AND created_at BETWEEN ? AND ? AND status = 'C') AS used_minutes`,
             [
@@ -334,7 +353,7 @@ export const partnerChargingStart = async (req, resp) => {
         if (sessionChecks?.connector_busy > 0) {
             return resp.json({ message: ['The connector is already occupied.'], status: 0, code: 422, error: true });
         }
-        if (customer.monthly_session_allocation > 0
+        if (customer && customer.monthly_session_allocation > 0
             && sessionChecks?.total_session >= customer.monthly_session_allocation) {
             return resp.json({
                 message : ['You have reached the maximum number of allowed sessions.'],
@@ -343,7 +362,7 @@ export const partnerChargingStart = async (req, resp) => {
                 error   : true,
             });
         }
-        if (parseFloat(customer.kwh_allocation_per_month) > 0
+        if (customer && parseFloat(customer.kwh_allocation_per_month) > 0
             && parseFloat(sessionChecks?.used_kwh || 0) >= parseFloat(customer.kwh_allocation_per_month)) {
             return resp.json({
                 message : ['You have reached your monthly kWh allocation.'],
@@ -352,7 +371,7 @@ export const partnerChargingStart = async (req, resp) => {
                 error   : true,
             });
         }
-        if (Number(customer.allocated_time_minutes) > 0
+        if (customer && Number(customer.allocated_time_minutes) > 0
             && Number(sessionChecks?.used_minutes || 0) >= Number(customer.allocated_time_minutes)) {
             return resp.json({
                 message : ['You have reached your monthly allocated charging time.'],
@@ -369,6 +388,62 @@ export const partnerChargingStart = async (req, resp) => {
                 message : 'Charger is offline or not sending meter data. Please try again later.',
             });
         }
+
+        const { needsCard, needsHold } = cardRuleForCharger(
+            charging_type,
+            charger.overstay_charge_per_min
+        );
+        const { payment_method_id, payment_intent_id } = mergeParam(req);
+        let payment = {
+            paymentMethodId  : null,
+            paymentIntentId  : null,
+            stripeCustomerId : null,
+            holdAmount       : 0,
+            paymentStatus    : 'none',
+        };
+        if (needsHold) {
+            const hold = payment_intent_id
+                ? await confirmHoldForStart({ paymentIntentId: payment_intent_id, riderId: rider_id })
+                : await createPartnerHoldIntent({
+                    rider,
+                    chargerId       : charger_id,
+                    connectorId     : connector_id,
+                    paymentMethodId : payment_method_id,
+                });
+            if (!hold.ok) {
+                return resp.json({
+                    status        : 0,
+                    code          : 422,
+                    error         : true,
+                    card_required : hold.cardRequired ? 1 : 0,
+                    message       : [hold.message || 'Payment could not be authorised.'],
+                });
+            }
+            if (!hold.authorised) {
+                return resp.json({
+                    status           : 1,
+                    code             : 200,
+                    payment_required : 1,
+                    message          : ['Confirm the AED 50 hold to start charging.'],
+                    data             : hold.sheet,
+                });
+            }
+            payment = hold;
+            paymentIntentToCancel = hold.paymentIntentId || null;
+        } else if (needsCard) {
+            const card = await rememberCard({ rider, paymentMethodId: payment_method_id });
+            if (!card.ok) {
+                return resp.json({
+                    status        : 0,
+                    code          : 422,
+                    error         : true,
+                    card_required : card.cardRequired ? 1 : 0,
+                    message       : [card.message],
+                });
+            }
+            payment = card;
+        }
+
         const hardware = await callPartnerHardware('start', charger_id, connector_id);
         const started = startCommandResult(hardware);
         if (!started.accepted) {
@@ -380,37 +455,50 @@ export const partnerChargingStart = async (req, resp) => {
                 chargerStatus: hardware.status,
                 chargerError : hardware.error || hardware.detail,
             });
+            await cancelEnergyHold(payment.paymentIntentId);
             return replyHardwareFailure(resp, started);
         }
 
         const start_time = moment().tz('Asia/Dubai').format('YYYY-MM-DD HH:mm:ss');
-        const customer_data = buildCustomerSnapshot(customer, charger);
+        const customer_data = JSON.stringify(buildSessionSnapshot(customer, rider, charger));
 
-        const insert = await insertRecord(
-            PARTNER_SESSION_TABLE,
-            [
-                'booking_id', 'rider_id', 'customer_id', 'charger_id', 'connector_id',
-                'total_consumption', 'total_duration', 'extra_minutes',
-                'start_time', 'end_time', 'start_kwh', 'end_kwh', 'customer_data', 'status',
-            ],
-            [
-                'booking_id', rider_id, customer.customer_id, charger_id, connector_id,
-                0, 0, 0,
-                start_time, null, meter?.energy || 0, 0, customer_data, 'S',
-            ]
-        );
+        let insert;
+        try {
+            insert = await insertRecord(
+                PARTNER_SESSION_TABLE,
+                [
+                    'booking_id', 'rider_id', 'customer_id', 'charger_id', 'connector_id',
+                    'total_consumption', 'total_duration', 'extra_minutes',
+                    'start_time', 'end_time', 'start_kwh', 'end_kwh', 'customer_data', 'status',
+                    'payment_method_id', 'payment_intent_id', 'stripe_customer_id', 'hold_amount', 'payment_status',
+                ],
+                [
+                    'booking_id', rider_id, customer?.customer_id || null, charger_id, connector_id,
+                    0, 0, 0,
+                    start_time, null, meter?.energy || 0, 0, customer_data, 'S',
+                    payment.paymentMethodId, payment.paymentIntentId, payment.stripeCustomerId,
+                    payment.holdAmount || 0, payment.paymentStatus || 'none',
+                ]
+            );
+        } catch (insertErr) {
+            await cancelEnergyHold(payment.paymentIntentId);
+            await callPartnerHardware('stop', charger_id, connector_id);
+            throw insertErr;
+        }
 
         if (!insert?.insertId) {
             logChargeError('partnerChargingStart', 'Session insert returned no id', {
                 rider_id, charger_id, connector_id,
             });
+            await cancelEnergyHold(payment.paymentIntentId);
+            await callPartnerHardware('stop', charger_id, connector_id);
             return resp.json({ status: 0, message: 'Failed to Start Charge! Please try again after some time.' });
         }
 
         const booking_id = `PC${String(insert.insertId).padStart(3, '0')}`;
         await updateRecord(PARTNER_SESSION_TABLE, { booking_id }, ['id'], [insert.insertId]);
 
-        if (!customer.rider_id) {
+        if (customer && !customer.rider_id) {
             await updateRecord(
                 'partner_charger_customers',
                 { rider_id },
@@ -426,6 +514,7 @@ export const partnerChargingStart = async (req, resp) => {
                 rider_id, charger_id, connector_id, booking_id,
             });
         }
+        paymentIntentToCancel = null;
         const source_session_id = await sessionIdForBooking(charger_id, connector_id, booking_id);
         if (source_session_id) {
             await updateRecord(
@@ -441,14 +530,20 @@ export const partnerChargingStart = async (req, resp) => {
             charger_id,
             connector_id,
             charging_type,
-            unit_price  : charging_type === 'Paid' ? charger.unit_price : null,
-            station_id  : customer.station_id,
-            status      : 1,
-            code        : 200,
-            message     : ['Charging started successfully, you can track real-time speed on the app.'],
+            unit_price               : charging_type === 'Paid' ? charger.unit_price : null,
+            station_id               : charger.station_id || null,
+            overstay_charge_per_min  : Number(charger.overstay_charge_per_min) || 0,
+            overstay_starts_in       : Number(charger.overstay_starts_in) || 0,
+            hold_amount              : payment.holdAmount || 0,
+            status                   : 1,
+            code                     : 200,
+            message                  : ['Charging started successfully, you can track real-time speed on the app.'],
         });
     } catch (error) {
         const params = mergeParam(req);
+        if (paymentIntentToCancel) {
+            await cancelEnergyHold(paymentIntentToCancel).catch(() => {});
+        }
         logChargeError('partnerChargingStart', error, {
             rider_id     : params?.rider_id,
             charger_id   : params?.charger_id,
@@ -476,10 +571,9 @@ export const partnerStopCharge = async (req, resp) => {
         if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
 
         const chargingData = await queryDB(
-            `SELECT s.charger_id, s.connector_id, s.start_time, s.start_kwh, s.customer_data, rd.fcm_token
+            `SELECT s.charger_id, s.connector_id, s.status, s.customer_data
              FROM ${PARTNER_SESSION_TABLE} s
-             LEFT JOIN riders rd ON rd.rider_id = s.rider_id
-             WHERE s.booking_id = ? AND s.rider_id = ? AND s.status = 'S'
+             WHERE s.booking_id = ? AND s.rider_id = ? AND s.status IN ('S', 'O')
              LIMIT 1`,
             [booking_id, rider_id]
         );
@@ -487,101 +581,63 @@ export const partnerStopCharge = async (req, resp) => {
             return resp.json({ message: ['No charging activity was recorded'], status: 0, code: 422, error: true });
         }
 
-        const customer_data_parsed = typeof chargingData.customer_data === 'string'
-            ? JSON.parse(chargingData.customer_data)
-            : (chargingData.customer_data || {});
-
         try {
             await assignPartnerSessionIds();
         } catch (sessionErr) {
             logChargeError('partnerStopCharge session id', sessionErr, { rider_id, booking_id });
         }
-        const hardware = await callPartnerHardware(
-            'stop',
-            chargingData.charger_id,
-            chargingData.connector_id
-        );
-        const stopped = stopCommandResult(hardware);
-        if (!stopped.close) {
-            logChargeError('partnerStopCharge', stopped.message, {
-                rider_id,
-                booking_id,
-                charger_id    : chargingData.charger_id,
-                connector_id  : chargingData.connector_id,
-                httpStatus    : hardware.httpStatus,
-                chargerStatus : hardware.status,
-                chargerError  : hardware.error || hardware.detail,
-            });
-            return replyHardwareFailure(resp, stopped);
+
+        if (chargingData.status === 'S') {
+            const hardware = await callPartnerHardware(
+                'stop',
+                chargingData.charger_id,
+                chargingData.connector_id
+            );
+            const stopped = stopCommandResult(hardware);
+            if (!stopped.close) {
+                logChargeError('partnerStopCharge', stopped.message, {
+                    rider_id,
+                    booking_id,
+                    charger_id    : chargingData.charger_id,
+                    connector_id  : chargingData.connector_id,
+                    httpStatus    : hardware.httpStatus,
+                    chargerStatus : hardware.status,
+                    chargerError  : hardware.error || hardware.detail,
+                });
+                return replyHardwareFailure(resp, stopped);
+            }
         }
 
-        const meter = await latestMeterSample(chargingData.charger_id, chargingData.connector_id);
-        const currentReading = parseFloat(meter?.energy || 0);
-        const start_time     = moment(chargingData.start_time, 'YYYY-MM-DD HH:mm:ss', 'Asia/Dubai');
-        const end_time       = moment().subtract(1, 'hour').subtract(30, 'minutes');
-        const diffInMinutes  = end_time.diff(start_time, 'minutes');
+        const frozen = await freezeEnergyOnStop(booking_id);
+        const closed = await finalizePartnerSession(booking_id);
+        if (closed?.closed) {
+            return resp.json({
+                status  : 1,
+                code    : 200,
+                message : ['Charging stopped successfully.'],
+                data    : closed,
+            });
+        }
 
-        const customer_data = customer_data_parsed;
-
-        const allocated_time = Number(customer_data.allocated_time_minutes || 0);
-        const extra_minutes  = diffInMinutes > allocated_time ? diffInMinutes - allocated_time : 0;
-        const total_consumption = parseFloat((currentReading - parseFloat(chargingData.start_kwh || 0)).toFixed(4));
-
-        const charging_type = customer_data.charging_type || 'Free';
-        const unit_price    = customer_data.unit_price;
-        const { energy_amount, extra_amount, subtotal } = computeSessionAmounts(
-            charging_type,
-            unit_price,
-            total_consumption,
-            extra_minutes,
-            customer_data.extra_charge_per_min_aed
-        );
-
-        const source_session_id = await sessionIdForBooking(
-            chargingData.charger_id,
-            chargingData.connector_id,
-            booking_id
-        );
-
-        const sessionUpdate = {
-            total_consumption,
-            total_duration    : diffInMinutes,
-            extra_minutes,
-            end_time          : moment(end_time).format('YYYY-MM-DD HH:mm:ss'),
-            end_kwh           : currentReading,
-            energy_amount,
-            extra_amount,
-            subtotal,
-            status            : 'C',
-        };
-        if (source_session_id) sessionUpdate.source_session_id = source_session_id;
-
-        await updateRecord(
-            PARTNER_SESSION_TABLE,
-            sessionUpdate,
-            ['booking_id'],
-            [booking_id]
-        );
-
-        const href    = 'partner_charger_booking/' + booking_id;
-        const heading = 'Charging Session Completed';
-        const desc    = `Your charging session has been successfully completed.`;
-        createNotification(heading, desc, 'Partner Charging Booking', 'Rider', 'Admin', '', rider_id, href);
-        pushNotification(chargingData.fcm_token, heading, desc, 'RDRFCM', href);
-
+        const snapshot = parseSnapshot(frozen?.customer_data || chargingData.customer_data);
+        const overstay = previewOverstay(frozen, snapshot);
+        const energy = Number(frozen?.energy_amount || 0);
         return resp.json({
             status  : 1,
             code    : 200,
-            message : ['Charging stopped successfully.'],
+            message : ['Charging stopped. Overstay charges start after the free minutes if the cable stays plugged in.'],
             data    : {
                 booking_id,
-                total_consumption,
-                total_duration : diffInMinutes,
-                extra_minutes,
-                charging_type,
-                energy_amount,
-                extra_amount,
-                subtotal,
+                status                  : 'O',
+                charging_type           : snapshot.charging_type || 'Free',
+                energy_amount           : energy,
+                overstay_minutes        : overstay.overstay_minutes,
+                overstay_amount         : overstay.overstay_amount,
+                overstay_charge_per_min : Number(snapshot.overstay_charge_per_min) || 0,
+                overstay_starts_in      : Number(snapshot.overstay_starts_in) || 0,
+                extra_minutes           : overstay.overstay_minutes,
+                extra_amount            : overstay.overstay_amount,
+                subtotal                : sessionTotal(energy, overstay.overstay_amount),
             },
         });
     } catch (error) {
@@ -611,8 +667,11 @@ export const partnerChargingDetail = async (req, resp) => {
         });
         if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
 
+        await ensurePartnerChargeSchema();
         const chargingData = await queryDB(
-            `SELECT start_time, start_kwh, charger_id, connector_id, status, customer_data
+            `SELECT start_time, start_kwh, charger_id, connector_id, status, customer_data,
+                    total_consumption, energy_amount, overstay_minutes, overstay_amount, subtotal,
+                    charging_finished_at, captured_amount, amount_due, payment_status, total_duration
              FROM ${PARTNER_SESSION_TABLE}
              WHERE booking_id = ? AND rider_id = ?
              LIMIT 1`,
@@ -638,25 +697,37 @@ export const partnerChargingDetail = async (req, resp) => {
             return resp.json({ status: 0, code: 201, message: Object.values(grouped) });
         }
 
-        const customer_data = typeof chargingData.customer_data === 'string'
-            ? JSON.parse(chargingData.customer_data)
-            : (chargingData.customer_data || {});
-
+        const customer_data = parseSnapshot(chargingData.customer_data);
         const meter = await latestMeterSample(chargingData.charger_id, chargingData.connector_id);
         const currentReading = parseFloat(meter?.energy || 0);
-        const start_time     = moment(chargingData.start_time, 'YYYY-MM-DD HH:mm:ss');
-        const end_time       = moment().subtract(1, 'hour').subtract(30, 'minutes');
-        const diffInMinutes  = end_time.diff(start_time, 'minutes');
-        const total_consumption = parseFloat((currentReading - parseFloat(chargingData.start_kwh || 0)).toFixed(4));
-
+        const start_time = moment(chargingData.start_time);
+        const now = moment();
         const charging_type = customer_data.charging_type || 'Free';
-        const { energy_amount, extra_amount, subtotal } = computeSessionAmounts(
-            charging_type,
-            customer_data.unit_price,
-            total_consumption,
-            0,
-            customer_data.extra_charge_per_min_aed
-        );
+
+        let total_consumption = Math.max(0, parseFloat((currentReading - parseFloat(chargingData.start_kwh || 0)).toFixed(4)));
+        let energy_amount = calculateEnergy(charging_type, customer_data.unit_price, total_consumption);
+        let overstay = { overstay_minutes: 0, overstay_amount: 0 };
+        let session_time = Math.max(0, now.diff(start_time, 'minutes'));
+
+        if (chargingData.status === 'C' || chargingData.status === 'O') {
+            total_consumption = Number(chargingData.total_consumption) || 0;
+            energy_amount = Number(chargingData.energy_amount) || 0;
+            session_time = chargingData.status === 'C'
+                ? Number(chargingData.total_duration) || 0
+                : session_time;
+        }
+        if (chargingData.status === 'C') {
+            overstay = {
+                overstay_minutes : Number(chargingData.overstay_minutes) || 0,
+                overstay_amount  : Number(chargingData.overstay_amount) || 0,
+            };
+        } else if (chargingData.status === 'O') {
+            overstay = previewOverstay(chargingData, customer_data);
+        }
+
+        const subtotal = chargingData.status === 'C'
+            ? Number(chargingData.subtotal) || sessionTotal(energy_amount, overstay.overstay_amount)
+            : sessionTotal(energy_amount, overstay.overstay_amount);
 
         return resp.json({
             status  : 1,
@@ -664,19 +735,27 @@ export const partnerChargingDetail = async (req, resp) => {
             message : ['Charging Data'],
             data    : {
                 booking_id,
-                station_id      : customer_data.station_id,
-                station_name    : customer_data.station_name,
-                charger_id      : chargingData.charger_id,
-                connector_id    : chargingData.connector_id,
+                session_status           : chargingData.status,
+                station_id               : customer_data.station_id,
+                station_name             : customer_data.station_name,
+                charger_id               : chargingData.charger_id,
+                connector_id             : chargingData.connector_id,
                 charging_type,
-                unit_price      : customer_data.unit_price,
-                reat_time_speed : parseFloat(((meter?.power || 0) / 1000).toFixed(2)),
-                energy_added    : total_consumption.toFixed(2),
-                session_time    : diffInMinutes,
+                unit_price               : customer_data.unit_price,
+                reat_time_speed          : parseFloat(((meter?.power || 0) / 1000).toFixed(2)),
+                energy_added             : total_consumption.toFixed(2),
+                session_time,
                 energy_amount,
-                extra_amount,
-                session_cost    : subtotal.toFixed(2),
-                start_time      : moment(start_time).format('YYYY-MM-DD HH:mm:ss'),
+                overstay_minutes         : overstay.overstay_minutes,
+                overstay_amount          : overstay.overstay_amount,
+                overstay_charge_per_min  : Number(customer_data.overstay_charge_per_min) || 0,
+                overstay_starts_in       : Number(customer_data.overstay_starts_in) || 0,
+                extra_amount             : overstay.overstay_amount,
+                session_cost             : subtotal.toFixed(2),
+                captured_amount          : Number(chargingData.captured_amount) || 0,
+                amount_due               : Number(chargingData.amount_due) || 0,
+                payment_status           : chargingData.payment_status || 'none',
+                start_time               : start_time.isValid() ? start_time.format('YYYY-MM-DD HH:mm:ss') : chargingData.start_time,
             },
         });
     } catch (error) {
@@ -692,10 +771,8 @@ export const partnerChargingHistory = async (req, resp) => {
         const { isValid, errors } = validateFields(mergeParam(req), { rider_id: ['required'] });
         if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
 
+        await ensurePartnerChargeSchema();
         const customer = await resolvePartnerCustomer(rider_id);
-        if (!customer) {
-            return resp.json({ message: ['No partner customer found.'], status: 0, code: 422, error: true });
-        }
 
         const { startDate, endDate } = getPartnerMonthRange();
         const offset = (page_no - 1) * limit;
@@ -710,6 +787,8 @@ export const partnerChargingHistory = async (req, resp) => {
         const [sessions] = await db.execute(
             `SELECT SQL_CALC_FOUND_ROWS
                 booking_id, charger_id, connector_id, total_consumption, total_duration,
+                energy_amount, overstay_minutes, overstay_amount, subtotal,
+                captured_amount, amount_due, payment_status,
                 JSON_UNQUOTE(JSON_EXTRACT(customer_data, '$.charging_type')) AS charging_type,
                 ${formatDateTimeInQuery(['created_at'])}
              FROM ${PARTNER_SESSION_TABLE}
@@ -722,7 +801,9 @@ export const partnerChargingHistory = async (req, resp) => {
         const [[{ total }]] = await db.query('SELECT FOUND_ROWS() AS total');
         const totalPage = Math.max(Math.ceil(total / limit), 1);
         const used_session = Number(used?.used_session || 0);
-        const pending_session = Math.max(customer.monthly_session_allocation - used_session, 0);
+        const pending_session = customer
+            ? Math.max(customer.monthly_session_allocation - used_session, 0)
+            : 0;
 
         const [invoiceRows] = await db.execute(
             `SELECT invoice_id FROM ${PARTNER_INVOICE_TABLE} WHERE rider_id = ? LIMIT 1`,
@@ -735,7 +816,8 @@ export const partnerChargingHistory = async (req, resp) => {
             message : ['Charging Data'],
             data    : {
                 isInvoiceCreated : invoiceRows.length > 0 ? 1 : 0,
-                total_session    : customer.monthly_session_allocation,
+                is_partner_customer : customer ? 1 : 0,
+                total_session    : customer?.monthly_session_allocation || 0,
                 used_session,
                 pending_session  : String(pending_session),
                 session_list     : sessions,
@@ -833,44 +915,41 @@ export const partnerChargeInvoiceDetail = async (req, resp) => {
 /** Home widget — active partner session */
 export const partnerChargingDetailForHome = async (rider_id) => {
     try {
+        await ensurePartnerChargeSchema();
         const chargingData = await queryDB(
-            `SELECT booking_id, start_time, start_kwh, charger_id, connector_id, customer_data
+            `SELECT booking_id, start_time, start_kwh, charger_id, connector_id, customer_data,
+                    status, total_consumption, energy_amount, charging_finished_at
              FROM ${PARTNER_SESSION_TABLE}
-             WHERE rider_id = ? AND status = 'S'
+             WHERE rider_id = ? AND status IN ('S', 'O')
              ORDER BY id DESC LIMIT 1`,
             [rider_id]
         );
         if (!chargingData) return null;
 
-        const customer_data = typeof chargingData.customer_data === 'string'
-            ? JSON.parse(chargingData.customer_data)
-            : (chargingData.customer_data || {});
-
+        const customer_data = parseSnapshot(chargingData.customer_data);
         const meter = await latestMeterSample(chargingData.charger_id, chargingData.connector_id);
-        const currentReading  = parseFloat(meter?.energy || 0);
-        const start_time      = moment(chargingData.start_time, 'YYYY-MM-DD HH:mm:ss');
-        const end_time        = moment().subtract(1, 'hour').subtract(30, 'minutes');
-        const diffInMinutes   = end_time.diff(start_time, 'minutes');
-        const total_consumption = currentReading - parseFloat(chargingData.start_kwh || 0);
-
-        const { subtotal } = computeSessionAmounts(
-            customer_data.charging_type || 'Free',
-            customer_data.unit_price,
-            total_consumption,
-            0,
-            customer_data.extra_charge_per_min_aed
-        );
+        const currentReading = parseFloat(meter?.energy || 0);
+        const start_time = moment(chargingData.start_time);
+        const session_time = Math.max(0, moment().diff(start_time, 'minutes'));
+        const liveKwh = Math.max(0, currentReading - parseFloat(chargingData.start_kwh || 0));
+        const energy = chargingData.status === 'O'
+            ? Number(chargingData.energy_amount) || 0
+            : calculateEnergy(customer_data.charging_type, customer_data.unit_price, liveKwh);
+        const overstay = chargingData.status === 'O'
+            ? previewOverstay(chargingData, customer_data)
+            : { overstay_amount: 0 };
 
         return {
-            booking_id     : chargingData.booking_id,
-            charger_id     : chargingData.charger_id,
-            connector_id   : chargingData.connector_id,
-            charging_type  : customer_data.charging_type,
-            reat_time_speed: parseFloat(((meter?.power || 0) / 1000).toFixed(2)) || 0,
-            energy_added   : total_consumption,
-            session_time   : diffInMinutes,
-            session_cost   : subtotal.toFixed(2),
-            start_time     : moment(start_time).format('YYYY-MM-DD HH:mm:ss'),
+            booking_id      : chargingData.booking_id,
+            charger_id      : chargingData.charger_id,
+            connector_id    : chargingData.connector_id,
+            session_status  : chargingData.status,
+            charging_type   : customer_data.charging_type,
+            reat_time_speed : parseFloat(((meter?.power || 0) / 1000).toFixed(2)) || 0,
+            energy_added    : chargingData.status === 'O' ? Number(chargingData.total_consumption) || 0 : liveKwh,
+            session_time,
+            session_cost    : sessionTotal(energy, overstay.overstay_amount).toFixed(2),
+            start_time      : start_time.isValid() ? start_time.format('YYYY-MM-DD HH:mm:ss') : chargingData.start_time,
         };
     } catch (err) {
         console.error('partnerChargingDetailForHome', err);

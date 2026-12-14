@@ -16,6 +16,7 @@ dotenv.config();
 import { tryCatchErrorHandler } from "../middleware/errorHandler.js";
 import client, { io } from '../server.js'; // client: MQTT relay OFF for scan-charge cron
 import { PARTNER_SESSION_TABLE } from './api/partnerChargerUtils.js';
+import { finalizePartnerSession, noteChargingFinished } from './api/partnerChargerSettlement.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -685,104 +686,28 @@ export const communityChargerOngoingCheckCron = async () => {
     }
 };
 
-const partnerCronSessionAmounts = (
-    charging_type,
-    unit_price,
-    total_consumption,
-    extra_minutes,
-    extra_charge_per_min
-) => {
-    const energy_amount = charging_type === 'Paid'
-        ? parseFloat((total_consumption * (parseFloat(unit_price) || 0)).toFixed(4))
-        : 0;
-    const extra_amount = parseFloat((extra_minutes * (parseFloat(extra_charge_per_min) || 0)).toFixed(4));
-    const subtotal = parseFloat((energy_amount + extra_amount).toFixed(4));
-    return { energy_amount, extra_amount, subtotal };
-};
-
 /**
  * Partner scan charge — minute backup.
- * Closes a booking once the charger itself reports Available or Finishing,
- * using the latest gateway meter reading.
+ * Finishing means charging is done and the cable is still in: freeze kWh and start the overstay clock.
+ * Available means the cable is unplugged: bill energy plus overstay and settle the card.
  */
 export const partnerChargerCheckCron = async () => {
     try {
         const [rows] = await db.execute(`
-            SELECT
-                b.booking_id, b.charger_id, b.connector_id, b.start_kwh, b.start_time,
-                b.rider_id, b.customer_data,
-                (
-                    SELECT pch.energy
-                    FROM partner_charger_data_history pch
-                    WHERE pch.charger_id = b.charger_id AND pch.connector_id = b.connector_id
-                    ORDER BY pch.id DESC
-                    LIMIT 1
-                ) AS current_energy,
-                (
-                    SELECT h.status
-                    FROM partner_charger_session_history h
-                    WHERE h.charger_id = b.charger_id AND h.connector_id = b.connector_id
-                      AND h.status IN (
-                        'Available', 'Preparing', 'Charging', 'SuspendedEV',
-                        'SuspendedEVSE', 'Faulted', 'Finishing'
-                      )
-                    ORDER BY h.id DESC
-                    LIMIT 1
-                ) AS charger_status,
-                rd.fcm_token
+            SELECT b.booking_id
             FROM ${PARTNER_SESSION_TABLE} b
-            LEFT JOIN riders AS rd ON rd.rider_id = b.rider_id
-            WHERE b.status = 'S' AND b.created_at <= NOW() - INTERVAL 1 MINUTE
-            HAVING charger_status IN ('Available', 'Finishing')
+            WHERE b.status IN ('S', 'O')
+              AND b.created_at <= NOW() - INTERVAL 1 MINUTE
         `);
 
         for (const row of rows) {
             addTaskQ(async () => {
-                const currentReading = parseFloat(row.current_energy) || 0;
-                const customer_data = typeof row.customer_data === 'string'
-                    ? JSON.parse(row.customer_data)
-                    : (row.customer_data || {});
-
-                const startKwh = parseFloat(row.start_kwh) || 0;
-                const totalConsumption = parseFloat((currentReading - startKwh).toFixed(4));
-
-                const start_time_moment = moment(row.start_time, 'YYYY-MM-DD HH:mm:ss', 'Asia/Dubai');
-                const end_time          = moment().subtract(1, 'hour').subtract(30, 'minutes');
-                const diffInMinutes     = end_time.diff(start_time_moment, 'minutes');
-
-                const allocated_time = Number(customer_data.allocated_time_minutes || 0);
-                const extra_minutes  = diffInMinutes > allocated_time ? diffInMinutes - allocated_time : 0;
-                const charging_type  = customer_data.charging_type || 'Free';
-                const { energy_amount, extra_amount, subtotal } = partnerCronSessionAmounts(
-                    charging_type,
-                    customer_data.unit_price,
-                    totalConsumption,
-                    extra_minutes,
-                    customer_data.extra_charge_per_min_aed
-                );
-
-                await updateRecord(
-                    PARTNER_SESSION_TABLE,
-                    {
-                        total_consumption : totalConsumption,
-                        total_duration    : diffInMinutes,
-                        extra_minutes,
-                        end_time          : moment(end_time).format('YYYY-MM-DD HH:mm:ss'),
-                        end_kwh           : currentReading,
-                        energy_amount,
-                        extra_amount,
-                        subtotal,
-                        status            : 'C',
-                    },
-                    ['booking_id'],
-                    [row.booking_id]
-                );
-
-                const href    = 'partner_charger_booking/' + row.booking_id;
-                const heading = 'Charging Completed!';
-                const desc    = `Your vehicle has completed charging.`;
-                createNotification(heading, desc, 'Partner Charging Booking', 'Rider', 'Admin','', row.rider_id, href);
-                pushNotification(row.fcm_token, heading, desc, 'RDRFCM', href);
+                try {
+                    await noteChargingFinished(row.booking_id);
+                    await finalizePartnerSession(row.booking_id);
+                } catch (taskErr) {
+                    console.error('partnerChargerCheckCron session', row.booking_id, taskErr);
+                }
             });
         }
     } catch (err) {
@@ -795,17 +720,19 @@ export const partnerChargerCheckCron = async () => {
 export const partnerChargerOngoingCheckCron = async () => {
     try {
         const [rows] = await db.execute(`
-            SELECT b.booking_id, b.rider_id, rd.fcm_token
+            SELECT b.booking_id, b.rider_id, b.status, rd.fcm_token
             FROM ${PARTNER_SESSION_TABLE} b
             LEFT JOIN riders AS rd ON rd.rider_id = b.rider_id
-            WHERE b.status = 'S'
+            WHERE b.status IN ('S', 'O')
         `);
 
         for (const row of rows) {
             addTaskQ(async () => {
                 const href    = 'partner_charger_booking/' + row.booking_id;
-                const heading = 'Charging in Progress ';
-                const desc    = `Your vehicle is currently charging. Please keep an eye on your charging session.`;
+                const heading = row.status === 'O' ? 'Please unplug your vehicle' : 'Charging in Progress ';
+                const desc    = row.status === 'O'
+                    ? 'Charging is finished. Unplug the cable. Overstay charges apply after the free minutes.'
+                    : 'Your vehicle is currently charging. Please keep an eye on your charging session.';
                 createNotification(heading, desc, 'Partner Charging Booking', 'Rider', 'Admin','', row.rider_id, href);
                 pushNotification(row.fcm_token, heading, desc, 'RDRFCM', href);
             });

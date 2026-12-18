@@ -11,7 +11,7 @@ import { mergeParam, generateRandomPassword, checkNumber, generateOTP, storeOTP,
 dotenv.config();
 import { tryCatchErrorHandler } from "../../middleware/errorHandler.js";
 import { removeAllCards } from '../PaymentController.js';
-import { linkPartnerChargerCustomerToRider, countPartnerCustomerForRider } from './partnerChargerUtils.js';
+import { linkPartnerChargerCustomerToRider, countPartnerCustomerForRider } from '../../helper/partnerCharger/partnerChargerUtils.js';
 import { partnerChargingDetailForHome } from './PartnerScanChargeController.js';
 
 // Link admin-created charger installation inquiries to rider when mobile_no matches rider_mobile

@@ -5,8 +5,10 @@ import { createNotification, pushNotification } from '../../utils.js';
 import { PARTNER_SESSION_TABLE } from './partnerChargerUtils.js';
 import { latestMeterSample } from './partnerChargerMeter.js';
 import {
+    applyVat,
     calculateEnergy,
     calculateOverstay,
+    calculateParking,
     sessionTotal,
 } from './partnerChargerPricing.js';
 import { settlePartnerPayment } from './partnerChargerPayment.js';
@@ -106,10 +108,12 @@ export const noteChargingFinished = async (booking_id) => {
 
     if (session.status === 'S' && session.fcm_token) {
         const freeMinutes = Number(snapshot.overstay_starts_in) || 0;
-        const heading = 'Charging Finished';
+        const startsAt = moment(finishedAt).tz('Asia/Dubai').add(freeMinutes, 'minutes').format('h:mm A');
+        const place = snapshot.station_name || 'the charger';
+        const heading = 'Charging complete';
         const desc = freeMinutes > 0
-            ? `Charging is finished. Please unplug. Overstay charges start ${freeMinutes} minutes after this if the cable stays plugged in.`
-            : 'Charging is finished. Please unplug the cable.';
+            ? `Charging complete at ${place}. Please move your vehicle. Overstay charges start at ${startsAt}.`
+            : `Charging complete at ${place}. Please move your vehicle.`;
         const href = `partner_charger_booking/${booking_id}`;
         createNotification(heading, desc, 'Partner Charging Booking', 'Rider', 'Admin', '', session.rider_id, href);
         pushNotification(session.fcm_token, heading, desc, 'RDRFCM', href);
@@ -162,7 +166,7 @@ export const finalizePartnerSession = async (booking_id) => {
             `SELECT booking_id, rider_id, charger_id, connector_id, start_time, start_kwh, status,
                     customer_data, total_consumption, end_kwh, energy_amount, charging_finished_at,
                     payment_method_id, payment_intent_id, extra_payment_intent_id, stripe_customer_id,
-                    hold_amount, payment_status
+                    hold_amount, payment_status, ended_by
              FROM ${PARTNER_SESSION_TABLE}
              WHERE booking_id = ? AND status IN (?, ?)
              LIMIT 1
@@ -210,21 +214,26 @@ export const finalizePartnerSession = async (booking_id) => {
             startsInMinutes : snapshot.overstay_starts_in,
             ratePerMin      : snapshot.overstay_charge_per_min,
         });
-        const subtotal = sessionTotal(energy, overstay.overstay_amount);
+        const pluggedMinutes = Math.max(0, moment(unpluggedAt).diff(moment(session.start_time), 'minutes'));
+        const parking = calculateParking(snapshot.parking_type, snapshot.parking_rate, pluggedMinutes);
+        const subtotal = sessionTotal(energy, overstay.overstay_amount, parking);
+        const { vat_amount, total } = applyVat(subtotal);
         const start = moment(session.start_time);
         const chargingEnd = finishedAt ? moment(finishedAt) : moment(unpluggedAt);
         const chargingMinutes = Math.max(0, chargingEnd.diff(start, 'minutes'));
 
         const payment = await settlePartnerPayment({
             session  : { ...session, booking_id },
-            finalAed : subtotal,
+            finalAed : total,
         });
 
+        const endedBy = session.ended_by || 'Charging Completed';
         const [updated] = await conn.execute(
             `UPDATE ${PARTNER_SESSION_TABLE}
              SET total_consumption = ?, total_duration = ?, extra_minutes = ?,
                  end_time = ?, end_kwh = ?, energy_amount = ?, extra_amount = ?, subtotal = ?,
                  charging_finished_at = ?, overstay_minutes = ?, overstay_amount = ?,
+                 parking_amount = ?, vat_amount = ?, ended_by = ?,
                  captured_amount = ?, amount_due = ?, payment_status = ?,
                  extra_payment_intent_id = ?, status = 'C'
              WHERE booking_id = ? AND status IN ('S', 'O')`,
@@ -240,6 +249,9 @@ export const finalizePartnerSession = async (booking_id) => {
                 stamp(finishedAt),
                 overstay.overstay_minutes,
                 overstay.overstay_amount,
+                parking,
+                vat_amount,
+                endedBy,
                 payment.captured_amount,
                 payment.amount_due,
                 payment.payment_status,
@@ -256,10 +268,13 @@ export const finalizePartnerSession = async (booking_id) => {
             [session.rider_id]
         );
         const href = `partner_charger_booking/${booking_id}`;
-        const heading = 'Charging Session Completed';
+        const paid = Number(payment.captured_amount) > 0;
+        const heading = paid ? 'Payment taken' : 'Charging Session Completed';
         const desc = payment.amount_due > 0
-            ? `Your session total is AED ${subtotal.toFixed(2)}. AED ${Number(payment.amount_due).toFixed(2)} is still due.`
-            : `Your charging session is complete. Total AED ${subtotal.toFixed(2)}.`;
+            ? `Your session total is AED ${total.toFixed(2)}. AED ${Number(payment.amount_due).toFixed(2)} is still due.`
+            : paid
+                ? `Payment taken. Your charging session is complete. Total AED ${total.toFixed(2)}.`
+                : `Your charging session is complete. Total AED ${total.toFixed(2)}.`;
         createNotification(heading, desc, 'Partner Charging Booking', 'Rider', 'Admin', '', session.rider_id, href);
         pushNotification(rider?.fcm_token, heading, desc, 'RDRFCM', href);
 
@@ -285,6 +300,62 @@ export const finalizePartnerSession = async (booking_id) => {
     } finally {
         conn.release();
     }
+};
+
+/**
+ * Charger went offline. Bill only the energy already delivered. No overstay.
+ */
+export const closeOfflineSession = async (booking_id) => {
+    await ensurePartnerChargeSchema();
+    const session = await loadOpenSession(booking_id);
+    if (!session) return null;
+
+    const snapshot = parseSnapshot(session.customer_data);
+    const meter = await latestMeterSample(session.charger_id, session.connector_id);
+    let endKwh = Number(session.end_kwh) || Number(session.start_kwh) || 0;
+    let used = Number(session.total_consumption) || 0;
+    if (meter?.energy != null && meter.energy !== '') {
+        endKwh = parseFloat(meter.energy || 0);
+        used = Math.max(used, Math.max(0, parseFloat((endKwh - parseFloat(session.start_kwh || 0)).toFixed(4))));
+    }
+    const energy = calculateEnergy(snapshot.charging_type, snapshot.unit_price, used);
+    const subtotal = sessionTotal(energy, 0, 0);
+    const { vat_amount, total } = applyVat(subtotal);
+    const now = moment().tz('Asia/Dubai').format('YYYY-MM-DD HH:mm:ss');
+    const minutes = Math.max(0, moment(now).diff(moment(session.start_time), 'minutes'));
+
+    const payment = await settlePartnerPayment({
+        session  : { ...session, booking_id },
+        finalAed : total,
+    });
+
+    await updateRecord(PARTNER_SESSION_TABLE, {
+        status               : 'C',
+        total_consumption    : used,
+        total_duration       : minutes,
+        end_time             : now,
+        end_kwh              : endKwh,
+        energy_amount        : energy,
+        extra_amount         : 0,
+        overstay_minutes     : 0,
+        overstay_amount      : 0,
+        parking_amount       : 0,
+        subtotal,
+        vat_amount,
+        ended_by             : 'Offline',
+        charging_finished_at : session.charging_finished_at || now,
+        captured_amount      : payment.captured_amount,
+        amount_due           : payment.amount_due,
+        payment_status       : payment.payment_status,
+        extra_payment_intent_id : payment.extra_payment_intent_id,
+    }, ['booking_id'], [booking_id]);
+
+    const href = `partner_charger_booking/${booking_id}`;
+    const heading = 'Charger offline';
+    const desc = `The charger went offline. You are billed only for ${used.toFixed(2)} kWh already delivered. Total AED ${total.toFixed(2)}.`;
+    createNotification(heading, desc, 'Partner Charging Booking', 'Rider', 'Admin', '', session.rider_id, href);
+    pushNotification(session.fcm_token, heading, desc, 'RDRFCM', href);
+    return { closed: true, booking_id, ended_by: 'Offline' };
 };
 
 /** Preview overstay for an open session. This does not save or charge. */

@@ -1,6 +1,9 @@
 import moment from 'moment-timezone';
 
-export const ENERGY_HOLD_AED = 50;
+export const ENERGY_HOLD_AED = 100;
+export const VAT_RATE = 0.05;
+/** Driving time used by the proximity check. Meeting notes: 10–20 minutes. */
+export const PROXIMITY_MAX_MINUTES = 15;
 
 /** Whole minutes after the free window. At exactly the free time the charge is 0. */
 export const calculateOverstay = ({ finishedAt, unpluggedAt, startsInMinutes, ratePerMin }) => {
@@ -28,11 +31,31 @@ export const calculateEnergy = (chargingType, unitPrice, kwh) => {
     return parseFloat((used * (Number(unitPrice) || 0)).toFixed(4));
 };
 
-export const sessionTotal = (energyAmount, overstayAmount) => (
-    parseFloat(((Number(energyAmount) || 0) + (Number(overstayAmount) || 0)).toFixed(4))
+export const sessionTotal = (energyAmount, overstayAmount, parkingAmount = 0) => (
+    parseFloat((
+        (Number(energyAmount) || 0)
+        + (Number(overstayAmount) || 0)
+        + (Number(parkingAmount) || 0)
+    ).toFixed(4))
 );
 
-/** How a final bill is split between the AED 50 hold and a later charge. Amounts are in fils. */
+/** Parking is billed for the whole time the cable stays in, when the location charges by the hour. */
+export const calculateParking = (parkingType, ratePerHour, pluggedMinutes) => {
+    if (String(parkingType || 'none').trim().toLowerCase() !== 'hourly') return 0;
+    const rate = Number(ratePerHour) || 0;
+    const minutes = Math.max(0, Number(pluggedMinutes) || 0);
+    if (rate <= 0 || minutes <= 0) return 0;
+    return parseFloat(((minutes / 60) * rate).toFixed(4));
+};
+
+export const applyVat = (subtotal) => {
+    const base = Math.max(0, Number(subtotal) || 0);
+    const vat_amount = parseFloat((base * VAT_RATE).toFixed(2));
+    const total = parseFloat((base + vat_amount).toFixed(2));
+    return { subtotal: parseFloat(base.toFixed(4)), vat_amount, total };
+};
+
+/** How a final bill is split between the AED 100 hold and a later charge. Amounts are in fils. */
 export const splitSettlement = (finalAed, holdAed) => {
     const finalFils = Math.max(0, Math.round((Number(finalAed) || 0) * 100));
     const holdFils = Math.max(0, Math.round((Number(holdAed) || 0) * 100));
@@ -50,11 +73,14 @@ export const splitSettlement = (finalAed, holdAed) => {
     };
 };
 
-export const cardRuleForCharger = (chargingType, overstayPerMin) => {
+export const cardRuleForCharger = (chargingType, overstayPerMin, parkingType, parkingRate) => {
     const paid = String(chargingType || 'Free').trim() === 'Paid';
     const hasOverstay = (Number(overstayPerMin) || 0) > 0;
+    const hasParking = String(parkingType || 'none').trim().toLowerCase() === 'hourly'
+        && (Number(parkingRate) || 0) > 0;
+    const needsCard = paid || hasOverstay || hasParking;
     return {
-        needsCard : paid || hasOverstay,
-        needsHold : paid,
+        needsCard,
+        needsHold : needsCard,
     };
 };

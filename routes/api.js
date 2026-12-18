@@ -58,6 +58,12 @@ import {
     partnerChargeInvoices,
     partnerChargeInvoiceDetail,
 } from '../controller/api/PartnerScanChargeController.js';
+import {
+    fixedPublicChargerList,
+    fixedPublicChargerDetail,
+    fixedPublicChargerPrepare,
+    fixedChargingSessions,
+} from '../controller/api/FixedPublicChargerController.js';
  
 import rateLimit from 'express-rate-limit';
 
@@ -249,6 +255,12 @@ const authzAndAuthRoutes = [
     { method: 'get',   path: '/partner-charge-history',           handler: partnerChargingHistory },
     { method: 'get',   path: '/partner-charge-invoice-list',      handler: partnerChargeInvoices },
     { method: 'get',   path: '/partner-charge-invoice-detail',    handler: partnerChargeInvoiceDetail },
+
+    // PlusX Fixed Public Chargers — separate from the public charging station list
+    { method: 'get',   path: '/fixed-public-chargers',            handler: fixedPublicChargerList },
+    { method: 'get',   path: '/fixed-public-charger-detail',      handler: fixedPublicChargerDetail },
+    { method: 'post',  path: '/fixed-public-charger-prepare',     handler: fixedPublicChargerPrepare },
+    { method: 'get',   path: '/fixed-charging-sessions',          handler: fixedChargingSessions },
 ];
 
 // Define your upload rules in a config map

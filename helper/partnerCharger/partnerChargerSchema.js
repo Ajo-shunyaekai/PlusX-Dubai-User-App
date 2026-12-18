@@ -69,4 +69,37 @@ const applySchema = async () => {
     for (const [column, definition] of Object.entries(sessionColumns)) {
         await addColumn('partner_charger_charging_session', column, definition);
     }
+
+    const stationColumns = {
+        description           : 'TEXT NULL',
+        amenities             : 'VARCHAR(500) NULL DEFAULT NULL',
+        operator_name         : "VARCHAR(150) NULL DEFAULT NULL",
+        parking_type          : "VARCHAR(20) NOT NULL DEFAULT 'none'",
+        parking_rate          : 'DECIMAL(10,2) NOT NULL DEFAULT 0.00',
+        network_type          : "VARCHAR(20) NOT NULL DEFAULT 'public'",
+        free_session_minutes  : 'INT UNSIGNED NOT NULL DEFAULT 0',
+        free_daily_kwh        : 'DECIMAL(10,3) NOT NULL DEFAULT 0.000',
+        app_enabled           : 'TINYINT(1) NOT NULL DEFAULT 1',
+    };
+    for (const [column, definition] of Object.entries(stationColumns)) {
+        await addColumn('partner_charging_stations', column, definition);
+    }
+
+    await addColumn('partner_charger_customers', 'allocation_valid_until', 'DATE NULL DEFAULT NULL');
+    await addColumn('partner_charger_customers', 'whatsapp_sent', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await addColumn('partner_charger_customers', 'whatsapp_campaign_id', 'VARCHAR(64) NULL DEFAULT NULL');
+
+    const billColumns = {
+        parking_amount    : 'DECIMAL(12,4) NOT NULL DEFAULT 0.0000',
+        vat_amount        : 'DECIMAL(12,4) NOT NULL DEFAULT 0.0000',
+        peak_kw           : 'DECIMAL(10,3) NOT NULL DEFAULT 0.000',
+        access_tag        : 'VARCHAR(20) NULL DEFAULT NULL',
+        ended_by          : 'VARCHAR(40) NULL DEFAULT NULL',
+        session_code      : 'VARCHAR(40) NULL DEFAULT NULL',
+        limit_notified    : 'TINYINT(1) NOT NULL DEFAULT 0',
+        overstay_notified : 'TINYINT(1) NOT NULL DEFAULT 0',
+    };
+    for (const [column, definition] of Object.entries(billColumns)) {
+        await addColumn('partner_charger_charging_session', column, definition);
+    }
 };

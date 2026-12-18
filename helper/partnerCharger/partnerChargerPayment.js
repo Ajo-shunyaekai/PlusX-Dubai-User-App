@@ -1,7 +1,7 @@
 import Stripe from 'stripe';
 import dotenv from 'dotenv';
 import { queryDB } from '../../dbUtils.js';
-import { createAutoDebit, findCustomerByEmail } from '../PaymentController.js';
+import { createAutoDebit, findCustomerByEmail } from '../../controller/PaymentController.js';
 import { ENERGY_HOLD_AED, splitSettlement } from './partnerChargerPricing.js';
 
 dotenv.config();
@@ -63,7 +63,7 @@ const scheduleUnusedIntentCancel = (paymentIntentId) => {
 };
 
 /**
- * AED 50 hold, using the same PaymentIntent shape as /payment-intent.
+ * AED 100 hold, using the same PaymentIntent shape as /payment-intent.
  * capture_method is manual so the bank only reserves the amount.
  * A saved card follows /saved-card-payment (off_session + confirm).
  * Without a saved card, the app confirms the returned payment sheet, then calls start again.
@@ -137,7 +137,7 @@ export const createPartnerHoldIntent = async ({ rider, chargerId, connectorId, p
     }
 };
 
-/** The app confirmed the payment sheet. Start only when the AED 50 hold is authorised. */
+/** The app confirmed the payment sheet. Start only when the AED 100 hold is authorised. */
 export const confirmHoldForStart = async ({ paymentIntentId, riderId }) => {
     try {
         const stripe = stripeClient();
@@ -242,8 +242,8 @@ const captureHold = async (paymentIntentId, captureFils) => {
 };
 
 /**
- * Take the real total from the AED 50 hold and release the rest.
- * Anything above AED 50 is charged with createAutoDebit, the same saved-card charge used by other modules.
+ * Take the real total from the AED 100 hold and release the rest.
+ * Anything above AED 100 is charged with createAutoDebit, the same saved-card charge used by other modules.
  */
 export const settlePartnerPayment = async ({ session, finalAed }) => {
     const plan = splitSettlement(finalAed, session.hold_amount);

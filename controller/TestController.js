@@ -15,8 +15,9 @@ dotenv.config();
 
 import { tryCatchErrorHandler } from "../middleware/errorHandler.js";
 import client, { io } from '../server.js'; // client: MQTT relay OFF for scan-charge cron
-import { PARTNER_SESSION_TABLE } from './api/partnerChargerUtils.js';
-import { finalizePartnerSession, noteChargingFinished } from './api/partnerChargerSettlement.js';
+import { PARTNER_SESSION_TABLE } from '../helper/partnerCharger/partnerChargerUtils.js';
+import { finalizePartnerSession, noteChargingFinished } from '../helper/partnerCharger/partnerChargerSettlement.js';
+import { enforceFixedSessionLimits } from '../helper/partnerCharger/fixedPublicChargerLimits.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -704,7 +705,10 @@ export const partnerChargerCheckCron = async () => {
             addTaskQ(async () => {
                 try {
                     await noteChargingFinished(row.booking_id);
-                    await finalizePartnerSession(row.booking_id);
+                    const limited = await enforceFixedSessionLimits(row.booking_id);
+                    if (!limited?.ended_by || limited.ended_by !== 'Offline') {
+                        await finalizePartnerSession(row.booking_id);
+                    }
                 } catch (taskErr) {
                     console.error('partnerChargerCheckCron session', row.booking_id, taskErr);
                 }

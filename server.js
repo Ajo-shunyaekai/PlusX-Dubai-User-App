@@ -30,7 +30,7 @@ import {
     partnerChargerCheckCron,
     partnerChargerOngoingCheckCron,
 } from './controller/TestController.js';
-import { assignPartnerSessionIds } from './controller/api/partnerChargerSessionId.js';
+import { assignPartnerSessionIds } from './helper/partnerCharger/partnerChargerSessionId.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

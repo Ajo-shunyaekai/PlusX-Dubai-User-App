@@ -1,8 +1,3 @@
-/**
- * Partner Scan & Charge — assigned customers at partner stations (connector-aware).
- * Parallel to ScanChargerControllerNew.js; does not replace community scan charge.
- */
-
 import axios from 'axios';
 import moment from 'moment-timezone';
 import db from '../../config/db.js';

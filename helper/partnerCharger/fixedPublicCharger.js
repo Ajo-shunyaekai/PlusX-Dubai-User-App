@@ -161,7 +161,7 @@ const usageByStation = async (rider_id, startDate, endDate) => {
          GROUP BY pc.station_id`,
         [rider_id, startDate, endDate]
     );
-    return new Map(rows.map((row) => [row.station_id, row]));
+    return new Map(rows.map((row) => [String(row.station_id), row]));
 };
 
 export const kwhUsedToday = async (rider_id, station_id) => {
@@ -289,20 +289,22 @@ export const fixedChargerList = async ({ rider_id, latitude, longitude, search_t
     const selected = String(filter || 'all').trim().toLowerCase();
     const stations = await loadStations(latitude, longitude, search);
     const members = await loadRiderMembers(rider_id);
-    const memberByStation = new Map(members.map((row) => [row.station_id, row]));
+    const memberByStation = new Map(members.map((row) => [String(row.station_id), row]));
     const { startDate, endDate } = getPartnerMonthRange();
     const usage = await usageByStation(rider_id, startDate, endDate);
 
     const allocated = [];
     const nearby = [];
     for (const row of stations) {
-        const member = memberByStation.get(row.station_id);
-        const community = isCommunityStation(row);
-        if (community) {
-            if (!member) continue;
-            allocated.push(mapListRow(row, allocationState(member, usage.get(row.station_id))));
+        const stationId = String(row.station_id);
+        const member = memberByStation.get(stationId);
+        // Assigned stations always belong in allocated, including public stations
+        // that were linked to this rider from the admin customer screen.
+        if (member) {
+            allocated.push(mapListRow(row, allocationState(member, usage.get(stationId))));
             continue;
         }
+        if (isCommunityStation(row)) continue;
         nearby.push(mapListRow(row, null));
     }
 

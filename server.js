@@ -37,7 +37,7 @@ const __dirname = path.dirname(__filename);
 
 const corsOptions = {
     origin : [
-        'https://backend.plusxelectric.com'
+        'https://backend.plusxelectric.com',
     ],
     // origin : "*",
     methods: 'GET, POST, PUT, DELETE',

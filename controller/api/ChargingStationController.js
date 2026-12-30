@@ -6,6 +6,12 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import { mergeParam, getOpenAndCloseTimings, asyncHandler, getSingleRoute, getMultipleRoute} from '../../utils.js';
+import { ensurePartnerChargeSchema } from '../../helper/partnerCharger/partnerChargerSchema.js';
+import {
+    canOpenPartnerStationDetail,
+    fixedChargerDetail,
+    loadPartnerPublicListStations,
+} from '../../helper/partnerCharger/fixedPublicCharger.js';
 
 const haversine = (latitudeColumn, longitudeColumn) => (
     `(6367 * ACOS(COS(RADIANS(?)) * COS(RADIANS(${latitudeColumn})) * COS(RADIANS(${longitudeColumn}) - RADIANS(?)) + SIN(RADIANS(?)) * SIN(RADIANS(${latitudeColumn}))))`
@@ -16,6 +22,15 @@ const withDrivingDistance = async (origin, stations) => {
     return getMultipleRoute(origin, stations);
 };
 
+const publicStationSelect = (extraColumns = '') => `
+        SELECT 
+            station_id, station_name, station_image, latitude, longitude, charging_for, charger_type, charging_point, price, status, always_open, 
+            REPLACE(open_days, "_", ", ") AS open_days, 
+            REPLACE(open_timing, "_", ", ") AS open_timing${extraColumns},
+            ${haversine('latitude', 'longitude')} AS distance 
+        FROM 
+            public_charging_station_list `;
+
 export const stationList = asyncHandler(async (req, resp) => {
     const { rider_id, latitude, longitude, page_no, search_text, sort_by } = mergeParam(req);
         
@@ -25,39 +40,36 @@ export const stationList = asyncHandler(async (req, resp) => {
     
     if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
 
+    await ensurePartnerChargeSchema();
+
     const limit = 10;
     const start = (page_no * limit) - limit;
     const search = search_text && search_text.trim() !== '' ? search_text.trim() : '';
+    const sortDesc = sort_by === 'd';
+    const sortOrder = sortDesc ? 'DESC' : 'ASC';
 
-    let countQuery = `SELECT COUNT(*) AS total FROM public_charging_station_list`;
-    let countParams = [];
-    if (search) {
-        countQuery += " WHERE station_name LIKE ?";
-        countParams.push(`%${search}%`);
-    }
-    const [[{ total: publicTotal }]] = await db.execute(countQuery, countParams);
+    const partnerStations = await loadPartnerPublicListStations({
+        latitude,
+        longitude,
+        search,
+        sortDesc,
+    });
 
-    let query = `
-        SELECT 
-            station_id, station_name, station_image, latitude, longitude, charging_for, charger_type, charging_point, price, status, always_open, 
-            REPLACE(open_days, "_", ", ") AS open_days, 
-            REPLACE(open_timing, "_", ", ") AS open_timing, 
-            ${haversine('latitude', 'longitude')} AS distance 
-        FROM 
-            public_charging_station_list `;
+    let query = publicStationSelect();
     const queryParams = [latitude, longitude, latitude];
     if (search) {
         query += " WHERE station_name LIKE ?";
         queryParams.push(`%${search}%`);
     }
-    const sortOrder = (sort_by === 'd') ? 'DESC' : 'ASC';
-    query += ` ORDER BY distance ${sortOrder} LIMIT ${limit} OFFSET ${start}`;
+    query += ` ORDER BY distance ${sortOrder}`;
     const [rows] = await db.execute(query, queryParams);
-    const stations = rows.map((row) => ({ ...row, station_source: 'public' }));
+    const publicStations = rows.map((row) => ({ ...row, station_source: 'public' }));
+    const combined = [...partnerStations, ...publicStations];
+    const pageRows = combined.slice(start, start + limit);
 
     const origin = `${latitude}, ${longitude}`;
-    const routeResults = await withDrivingDistance(origin, stations);
-    const total = Number(publicTotal || 0);
+    const routeResults = await withDrivingDistance(origin, pageRows);
+    const total = combined.length;
     const total_page = Math.ceil(total / limit) || 1;
 
     return resp.json({
@@ -95,7 +107,27 @@ export const stationDetail = asyncHandler(async (req, resp) => {
     );
 
     if (!station) {
-        return resp.json({ status: 0, code: 422, message: ['Charging station not found.'] });
+        const allowed = await canOpenPartnerStationDetail(rider_id, station_id);
+        if (!allowed) {
+            return resp.json({ status: 0, code: 422, message: ['Charging station not found.'] });
+        }
+        const partnerStation = await fixedChargerDetail({
+            rider_id,
+            station_id,
+            latitude,
+            longitude,
+        });
+        if (!partnerStation) {
+            return resp.json({ status: 0, code: 422, message: ['Charging station not found.'] });
+        }
+        return resp.json({
+            status       : 1,
+            code         : 200,
+            message      : ["Charging Station Details fetched successfully!"],
+            data         : { ...partnerStation, station_source: 'partner' },
+            gallery_data : partnerStation.cover_image ? [partnerStation.cover_image] : [],
+            base_url     : `${process.env.DIR_UPLOADS}charging-station-images/`
+        });
     }
 
     station.station_source = 'public';
@@ -125,6 +157,12 @@ export const nearestChargerList = asyncHandler(async (req, resp) => {
     });
     if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
 
+    await ensurePartnerChargeSchema();
+    const partnerStations = await loadPartnerPublicListStations({
+        latitude,
+        longitude,
+    });
+
     const [chargers] = await db.execute(`
         SELECT 
             station_id, station_name, address, status, station_image, latitude, longitude, description, charging_for, charger_type, charging_point, price, status, always_open, 
@@ -138,7 +176,10 @@ export const nearestChargerList = asyncHandler(async (req, resp) => {
         LIMIT 20
         `,[latitude, longitude ,latitude] 
     );
-    const stations = chargers.map((row) => ({ ...row, station_source: 'public' }));
+    const stations = [
+        ...partnerStations,
+        ...chargers.map((row) => ({ ...row, station_source: 'public' })),
+    ];
 
     const origin = `${latitude}, ${longitude}`;
     const routeResults = await withDrivingDistance(origin, stations);

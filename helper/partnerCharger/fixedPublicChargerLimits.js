@@ -9,6 +9,7 @@ import { calculateEnergy } from './partnerChargerPricing.js';
 import { kwhUsedToday } from './fixedPublicCharger.js';
 import { calculateOverstay } from './partnerChargerPricing.js';
 import { closeOfflineSession, freezeEnergyOnStop } from './partnerChargerSettlement.js';
+import { ensurePartnerChargeSchema } from './partnerChargerSchema.js';
 
 const DUBAI = 'Asia/Dubai';
 const OFFLINE_AFTER_MINUTES = 5;
@@ -48,6 +49,7 @@ const notify = (session, heading, desc) => {
  * and closes it immediately when the charger stops reporting.
  */
 export const enforceFixedSessionLimits = async (booking_id) => {
+    await ensurePartnerChargeSchema();
     const session = await queryDB(
         `SELECT s.booking_id, s.rider_id, s.charger_id, s.connector_id, s.start_time, s.start_kwh,
                 s.status, s.customer_data, s.total_consumption, s.hold_amount, s.peak_kw,
@@ -93,26 +95,54 @@ export const enforceFixedSessionLimits = async (booking_id) => {
     if (session.status !== 'S' || meter?.energy == null) return { changed: false };
 
     const used = Math.max(0, parseFloat((parseFloat(meter.energy) - parseFloat(session.start_kwh || 0)).toFixed(4)));
-    const minutes = Math.max(0, moment().diff(moment(session.start_time), 'minutes'));
+    const minutes = Math.max(0, moment().diff(moment(session.start_time), 'seconds') / 60);
     const speedKw = parseFloat(((Number(meter.power) || 0) / 1000).toFixed(3));
     if (speedKw > Number(session.peak_kw || 0)) {
         await updateRecord(PARTNER_SESSION_TABLE, { peak_kw: speedKw }, ['booking_id'], [booking_id]);
     }
 
     const energy = calculateEnergy(snapshot.charging_type, snapshot.unit_price, used);
-    const sessionCap = Number(snapshot.free_session_minutes) || 0;
-    const dailyCap = Number(snapshot.free_daily_kwh) || 0;
-    const minuteCap = snapshot.access_tag === 'Community' ? Number(snapshot.allocated_time_minutes) || 0 : 0;
-    const kwhCap = snapshot.access_tag === 'Community' ? Number(snapshot.kwh_allocation_per_month) || 0 : 0;
+    const isFreeSession = String(snapshot.charging_type || 'Free').trim().toLowerCase() !== 'paid';
+    let chargerTimeCap = isFreeSession ? Number(snapshot.time_limit) || 0 : 0;
+    let sessionKwCap = isFreeSession ? Number(snapshot.kw_limit) || 0 : 0;
+    if (isFreeSession && (chargerTimeCap <= 0 || sessionKwCap <= 0)) {
+        const charger = await queryDB(
+            `SELECT charging_type, time_limit, kw_limit
+             FROM partner_chargers
+             WHERE charger_id = ? AND status = 1
+             LIMIT 1`,
+            [session.charger_id]
+        );
+        if (String(charger?.charging_type || 'Free').trim().toLowerCase() !== 'paid') {
+            if (chargerTimeCap <= 0) chargerTimeCap = Number(charger?.time_limit) || 0;
+            if (sessionKwCap <= 0) sessionKwCap = Number(charger?.kw_limit) || 0;
+        }
+    }
+    const sessionCap = isFreeSession
+        ? (chargerTimeCap > 0 ? chargerTimeCap : (Number(snapshot.free_session_minutes) || 0))
+        : 0;
+    const dailyCap = isFreeSession ? Number(snapshot.free_daily_kwh) || 0 : 0;
+    const isAllocatedMemberSession = snapshot.access_tag === 'Community'
+        || String(snapshot.network_type || '') === 'community'
+        || String(snapshot.charging_mode || '').toLowerCase() === 'manual';
+    const minuteCap = isAllocatedMemberSession ? Number(snapshot.allocated_time_minutes) || 0 : 0;
+    const kwhCap = isAllocatedMemberSession ? Number(snapshot.kwh_allocation_per_month) || 0 : 0;
     let monthKwh = used;
     let monthMinutes = minutes;
     if ((kwhCap > 0 || minuteCap > 0) && snapshot.customer_id) {
         const { startDate, endDate } = getPartnerMonthRange();
         const month = await queryDB(
-            `SELECT COALESCE(SUM(total_consumption), 0) AS used_kwh,
-                    COALESCE(SUM(CASE WHEN status = 'C' THEN total_duration ELSE 0 END), 0) AS used_minutes
-             FROM ${PARTNER_SESSION_TABLE}
-             WHERE rider_id = ? AND created_at BETWEEN ? AND ? AND status <> 'F'`,
+            `SELECT COALESCE(SUM(s.total_consumption), 0) AS used_kwh,
+                    COALESCE(SUM(CASE WHEN s.status = 'C' THEN s.total_duration ELSE 0 END), 0) AS used_minutes
+             FROM ${PARTNER_SESSION_TABLE} s
+             INNER JOIN partner_chargers pc ON pc.charger_id = s.charger_id
+             LEFT JOIN partner_charging_stations ps ON ps.station_id = pc.station_id
+             WHERE s.rider_id = ? AND s.created_at BETWEEN ? AND ? AND s.status <> 'F'
+               AND (
+                    s.access_tag = 'Community'
+                    OR pc.charging_mode = 'manual'
+                    OR ps.network_type = 'community'
+               )`,
             [session.rider_id, startDate, endDate]
         );
         monthKwh = Number(month?.used_kwh || 0) + used;
@@ -125,6 +155,7 @@ export const enforceFixedSessionLimits = async (booking_id) => {
     }
 
     const nearLimit = (sessionCap > 0 && minutes >= sessionCap * 0.8 && minutes < sessionCap)
+        || (sessionKwCap > 0 && used >= sessionKwCap * 0.8 && used < sessionKwCap)
         || (dailyCap > 0 && todayKwh >= dailyCap * 0.8 && todayKwh < dailyCap);
     if (nearLimit && !Number(session.limit_notified)) {
         notify(session, 'Free limit nearly reached', 'Your free charging limit is nearly reached. Charging will stop when the limit is used.');
@@ -133,6 +164,7 @@ export const enforceFixedSessionLimits = async (booking_id) => {
 
     let endedBy = '';
     if (sessionCap > 0 && minutes >= sessionCap) endedBy = 'Limit reached';
+    else if (sessionKwCap > 0 && used >= sessionKwCap) endedBy = 'Limit reached';
     else if (dailyCap > 0 && todayKwh >= dailyCap) endedBy = 'Limit reached';
     else if (minuteCap > 0 && monthMinutes >= minuteCap) endedBy = 'Allocation reached';
     else if (kwhCap > 0 && monthKwh >= kwhCap) endedBy = 'Allocation reached';

@@ -90,6 +90,63 @@ export const parkingLabel = (parkingType, parkingRate) => {
     return 'Not applicable';
 };
 
+export const showsOnPublicList = (station) => Number(station?.show_on_public_list) === 1;
+
+const chargerKind = (value) => {
+    const kind = String(value || '').trim().toUpperCase();
+    return kind === 'DC' ? 'DC' : (kind === 'AC' ? 'AC' : '');
+};
+
+const money2 = (value) => parseFloat((Number(value) || 0).toFixed(2));
+
+export const whatYouPayFromChargers = (chargers) => {
+    const byKind = { AC: [], DC: [] };
+    for (const row of chargers || []) {
+        const kind = chargerKind(row.charger_type);
+        if (kind) byKind[kind].push(row);
+    }
+    return ['AC', 'DC'].filter((kind) => byKind[kind].length).map((kind) => {
+        const paidPrices = byKind[kind]
+            .filter((row) => priceTag(row.charging_type) === 'Paid')
+            .map((row) => Number(row.unit_price))
+            .filter((value) => Number.isFinite(value));
+        const paid = paidPrices.length > 0;
+        const price = paid ? Math.max(...paidPrices) : 0;
+        return {
+            charger_type   : kind,
+            label          : `${kind} Charging`,
+            charging_type  : paid ? 'Paid' : 'Free',
+            price_per_kwh  : paid ? money2(price) : 0,
+            price_label    : paid ? `AED ${money2(price).toFixed(2)} / kWh` : 'Free',
+        };
+    });
+};
+
+export const overstayFromChargers = (chargers) => {
+    let rate = 0;
+    let startsIn = 0;
+    for (const row of chargers || []) {
+        const nextRate = Number(row.overstay_charge_per_min) || 0;
+        if (nextRate > rate) {
+            rate = nextRate;
+            startsIn = Number(row.overstay_starts_in) || 0;
+        }
+    }
+    const grace = startsIn > 0 ? ` after ${startsIn} min grace` : '';
+    return {
+        overstay_charge_per_min : money2(rate),
+        overstay_starts_in      : startsIn,
+        overstay_label          : rate > 0 ? `AED ${money2(rate).toFixed(2)} / min${grace}` : 'Not applicable',
+    };
+};
+
+const chargerDisplayLabel = (row) => {
+    const power = Number(row.rated_power_kw) || 0;
+    const kind = chargerKind(row.charger_type) || String(row.charger_type || '').trim();
+    const connector = String(row.connector_type || '').trim();
+    return [row.charger_id, `${power} kW ${kind}`.trim(), connector].filter(Boolean).join(' · ');
+};
+
 export const locationMissing = (latitude, longitude) => {
     const lat = Number(latitude);
     const lng = Number(longitude);
@@ -157,7 +214,13 @@ const usageByStation = async (rider_id, startDate, endDate) => {
                 COALESCE(SUM(CASE WHEN s.status = 'C' THEN s.total_duration ELSE 0 END), 0) AS used_minutes
          FROM ${PARTNER_SESSION_TABLE} s
          INNER JOIN partner_chargers pc ON pc.charger_id = s.charger_id
+         LEFT JOIN partner_charging_stations ps ON ps.station_id = pc.station_id
          WHERE s.rider_id = ? AND s.created_at BETWEEN ? AND ? AND s.status <> 'F'
+           AND (
+                s.access_tag = 'Community'
+                OR pc.charging_mode = 'manual'
+                OR ps.network_type = 'community'
+           )
          GROUP BY pc.station_id`,
         [rider_id, startDate, endDate]
     );
@@ -223,11 +286,13 @@ const loadStations = async (latitude, longitude, search) => {
             ps.station_id, ps.station_name, ps.address, ps.latitude, ps.longitude,
             ps.operating_hours, ps.station_status, ps.status, ps.description, ps.amenities,
             ps.operator_name, ps.parking_type, ps.parking_rate, ps.network_type,
-            ps.free_session_minutes, ps.free_daily_kwh, ps.app_enabled,
+            ps.free_session_minutes, ps.free_daily_kwh, ps.app_enabled, ps.show_on_public_list,
+            ps.cover_image, ps.available_for,
             COALESCE(SUM(pc.connector_count), 0) AS charging_point,
             GROUP_CONCAT(DISTINCT pc.connector_type ORDER BY pc.connector_type SEPARATOR ', ') AS charger_type,
+            GROUP_CONCAT(DISTINCT pc.charger_type ORDER BY pc.charger_type SEPARATOR ', ') AS ac_dc_type,
             GROUP_CONCAT(DISTINCT CONCAT(pc.rated_power_kw, ' kW ', pc.charger_type) ORDER BY pc.rated_power_kw SEPARATOR ', ') AS power_label,
-            MIN(CASE WHEN pc.charging_type = 'Paid' THEN pc.unit_price END) AS paid_price,
+            MAX(CASE WHEN pc.charging_type = 'Paid' THEN pc.unit_price END) AS paid_price,
             MAX(pc.overstay_charge_per_min) AS overstay_charge_per_min,
             MAX(CASE WHEN pc.charging_mode = 'manual' THEN 1 ELSE 0 END) AS has_member_charger,
             ${haversineSql('ps.latitude', 'ps.longitude')} AS distance
@@ -247,7 +312,8 @@ const loadStations = async (latitude, longitude, search) => {
         GROUP BY ps.station_id, ps.station_name, ps.address, ps.latitude, ps.longitude,
                  ps.operating_hours, ps.station_status, ps.status, ps.description, ps.amenities,
                  ps.operator_name, ps.parking_type, ps.parking_rate, ps.network_type,
-                 ps.free_session_minutes, ps.free_daily_kwh, ps.app_enabled
+                 ps.free_session_minutes, ps.free_daily_kwh, ps.app_enabled, ps.show_on_public_list,
+                 ps.cover_image, ps.available_for
         ORDER BY distance ASC`;
     const [rows] = await db.execute(sql, params);
     return rows;
@@ -279,7 +345,7 @@ const mapListRow = (row, memberState) => {
         minutes_left      : memberState?.minutes_left ?? null,
         free_session_minutes : Number(row.free_session_minutes) || 0,
         free_daily_kwh    : Number(row.free_daily_kwh) || 0,
-        start_disabled    : memberState ? (memberState.exhausted || memberState.expired ? 1 : 0) : 0,
+        start_disabled    : community && memberState && (memberState.exhausted || memberState.expired) ? 1 : 0,
     };
 };
 
@@ -304,6 +370,7 @@ export const fixedChargerList = async ({ rider_id, latitude, longitude, search_t
             allocated.push(mapListRow(row, allocationState(member, usage.get(stationId))));
             continue;
         }
+        if (!showsOnPublicList(row)) continue;
         if (isCommunityStation(row)) continue;
         nearby.push(mapListRow(row, null));
     }
@@ -326,8 +393,44 @@ export const fixedChargerList = async ({ rider_id, latitude, longitude, search_t
 
     return {
         allocated_locations : allocatedOut,
-        nearby_stations     : nearbyOut,
+        // TEMP: empty for frontend testing. Restore the line below afterwards.
+        // nearby_stations     : nearbyOut,
+        nearby_stations     : [],
     };
+};
+
+const mapPartnerPublicListRow = (row) => {
+    const hours = hoursForApp(row.operating_hours);
+    const paid = row.paid_price != null;
+    return {
+        station_id     : row.station_id,
+        station_name   : row.station_name,
+        station_image  : row.cover_image || '',
+        latitude       : row.latitude,
+        longitude      : row.longitude,
+        charging_for   : row.available_for || 'EV',
+        charger_type   : row.ac_dc_type || row.charger_type || '',
+        charging_point : Number(row.charging_point) || 0,
+        price          : paid ? 'Paid' : 'Free',
+        status         : 1,
+        always_open    : hours.always_open,
+        open_days      : hours.open_days,
+        open_timing    : hours.open_timing,
+        distance       : row.distance,
+        address        : row.address || '',
+        description    : row.description || '',
+        station_source : 'partner',
+    };
+};
+
+export const loadPartnerPublicListStations = async ({
+    latitude, longitude, search = '', sortDesc = false,
+}) => {
+    await ensurePartnerChargeSchema();
+    const rows = await loadStations(latitude, longitude, search);
+    const visible = rows.filter(showsOnPublicList).map(mapPartnerPublicListRow);
+    if (sortDesc) visible.sort((a, b) => Number(b.distance) - Number(a.distance));
+    return visible;
 };
 
 const chargesForStation = (station, chargers) => {
@@ -346,7 +449,7 @@ export const fixedChargerDetail = async ({ rider_id, station_id, latitude, longi
     const station = await queryDB(
         `SELECT station_id, station_name, address, latitude, longitude, operating_hours, station_status,
                 status, description, amenities, operator_name, parking_type, parking_rate, network_type,
-                free_session_minutes, free_daily_kwh, app_enabled
+                free_session_minutes, free_daily_kwh, app_enabled, show_on_public_list, cover_image
          FROM partner_charging_stations
          WHERE station_id = ? AND status = 1
          LIMIT 1`,
@@ -357,6 +460,7 @@ export const fixedChargerDetail = async ({ rider_id, station_id, latitude, longi
     const [chargers] = await db.execute(
         `SELECT charger_id, rated_power_kw, charger_type, connector_type, connector_count,
                 charging_type, unit_price, charger_status, charging_mode,
+                time_limit, kw_limit,
                 overstay_charge_per_min, overstay_starts_in
          FROM partner_chargers
          WHERE station_id = ? AND status = 1
@@ -377,10 +481,10 @@ export const fixedChargerDetail = async ({ rider_id, station_id, latitude, longi
     }
 
     const members = await loadRiderMembers(rider_id);
-    const member = members.find((row) => row.station_id === station_id) || null;
+    const member = members.find((row) => String(row.station_id) === String(station_id)) || null;
     const { startDate, endDate } = getPartnerMonthRange();
     const usage = await usageByStation(rider_id, startDate, endDate);
-    const allocation = allocationState(member, usage.get(station_id));
+    const allocation = allocationState(member, usage.get(String(station_id)));
     const todayKwh = await kwhUsedToday(rider_id, station_id);
     const dailyCap = Number(station.free_daily_kwh) || 0;
     const sessionCap = Number(station.free_session_minutes) || 0;
@@ -388,9 +492,11 @@ export const fixedChargerDetail = async ({ rider_id, station_id, latitude, longi
         .filter((row) => priceTag(row.charging_type) === 'Paid')
         .map((row) => Number(row.unit_price))
         .filter((value) => Number.isFinite(value));
-    const price = paidPrice.length ? Math.min(...paidPrice) : null;
-    const overstay = chargers.reduce((max, row) => Math.max(max, Number(row.overstay_charge_per_min) || 0), 0);
-    const overstayStarts = chargers.reduce((max, row) => Math.max(max, Number(row.overstay_starts_in) || 0), 0);
+    const price = paidPrice.length ? Math.max(...paidPrice) : null;
+    const whatYouPay = whatYouPayFromChargers(chargers);
+    const overstayInfo = overstayFromChargers(chargers);
+    const overstay = overstayInfo.overstay_charge_per_min;
+    const overstayStarts = overstayInfo.overstay_starts_in;
     const rule = chargesForStation(station, chargers);
     const hours = hoursForApp(station.operating_hours);
     const community = isCommunityStation(station);
@@ -432,13 +538,22 @@ export const fixedChargerDetail = async ({ rider_id, station_id, latitude, longi
         description          : station.description || '',
         amenities            : splitAmenities(station.amenities),
         operator_name        : station.operator_name || 'PlusX Electric',
+        cover_image          : station.cover_image || '',
+        show_on_public_list  : showsOnPublicList(station) ? 1 : 0,
         location_on          : on ? 1 : 0,
         network_type         : community ? 'community' : 'public',
         price_tag            : price == null ? 'Free' : 'Paid',
         access_tag           : community ? 'Community' : (price == null ? 'Free' : 'Paid'),
         price_per_kwh        : price,
+        what_you_pay         : whatYouPay,
         overstay_charge_per_min : overstay,
         overstay_starts_in   : overstayStarts,
+        overstay_label       : overstayInfo.overstay_label,
+        other_charges        : {
+            overstay_charge_per_min : overstay,
+            overstay_starts_in      : overstayStarts,
+            overstay_label          : overstayInfo.overstay_label,
+        },
         parking_type         : station.parking_type || 'none',
         parking_label        : parkingLabel(station.parking_type, station.parking_rate),
         parking_rate         : Number(station.parking_rate) || 0,
@@ -459,16 +574,36 @@ export const fixedChargerDetail = async ({ rider_id, station_id, latitude, longi
             : '',
         start_disabled       : startDisabled,
         start_disabled_reason: startDisabledReason,
+        chargers_count       : chargers.length,
+        chargers_label       : `${chargers.length} Charger${chargers.length === 1 ? '' : 's'}`,
         chargers             : chargers.map((row) => ({
             charger_id       : row.charger_id,
+            charger_label    : chargerDisplayLabel(row),
             rated_power_kw   : Number(row.rated_power_kw) || 0,
             charger_type     : row.charger_type || '',
             connector_type   : row.connector_type || '',
             charging_type    : priceTag(row.charging_type),
             unit_price       : priceTag(row.charging_type) === 'Paid' ? Number(row.unit_price) : 0,
+            overstay_charge_per_min : Number(row.overstay_charge_per_min) || 0,
+            overstay_starts_in : Number(row.overstay_starts_in) || 0,
             availability     : (busy.get(row.charger_id) || 0) > 0 ? 'Occupied' : 'Available',
         })),
     };
+};
+
+export const canOpenPartnerStationDetail = async (rider_id, station_id) => {
+    await ensurePartnerChargeSchema();
+    const station = await queryDB(
+        `SELECT station_id, show_on_public_list
+         FROM partner_charging_stations
+         WHERE station_id = ? AND status = 1
+         LIMIT 1`,
+        [station_id]
+    );
+    if (!station) return false;
+    if (showsOnPublicList(station)) return true;
+    const members = await loadRiderMembers(rider_id);
+    return members.some((row) => String(row.station_id) === String(station_id));
 };
 
 const fail = (message, extra = {}) => ({
@@ -497,7 +632,7 @@ export const evaluateFixedStart = async ({
     }
 
     const members = await loadRiderMembers(rider_id);
-    const member = members.find((row) => row.station_id === station.station_id) || null;
+    const member = members.find((row) => String(row.station_id) === String(station.station_id)) || null;
     const memberOnly = charger
         ? isMemberOnlyCharger(station, charger)
         : isCommunityStation(station);
@@ -508,7 +643,7 @@ export const evaluateFixedStart = async ({
 
     const { startDate, endDate } = getPartnerMonthRange();
     const usageMap = await usageByStation(rider_id, startDate, endDate);
-    const allocation = allocationState(member, usageMap.get(station.station_id));
+    const allocation = allocationState(member, usageMap.get(String(station.station_id)));
     if (memberOnly && allocation.expired) {
         return fail('Your free sessions at this location have expired.', { start_disabled: 1 });
     }
@@ -547,7 +682,7 @@ export const loadStationRow = async (station_id) => queryDB(
     `SELECT station_id, station_name, address, latitude, longitude, station_status, status,
             description, amenities, operator_name, parking_type, parking_rate, network_type,
             free_session_minutes, free_daily_kwh, app_enabled,
-            (SELECT MIN(CASE WHEN charging_type = 'Paid' THEN unit_price END)
+            (SELECT MAX(CASE WHEN charging_type = 'Paid' THEN unit_price END)
              FROM partner_chargers WHERE station_id = partner_charging_stations.station_id AND status = 1) AS paid_price,
             (SELECT MAX(overstay_charge_per_min)
              FROM partner_chargers WHERE station_id = partner_charging_stations.station_id AND status = 1) AS overstay_charge_per_min

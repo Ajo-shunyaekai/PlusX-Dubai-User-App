@@ -85,6 +85,17 @@ const applySchema = async () => {
         await addColumn('partner_charging_stations', column, definition);
     }
 
+    await addColumn(
+        'partner_chargers',
+        'time_limit',
+        'DECIMAL(10, 2) NULL DEFAULT NULL'
+    );
+    await addColumn(
+        'partner_chargers',
+        'kw_limit',
+        'DECIMAL(10, 3) NULL DEFAULT NULL'
+    );
+
     await addColumn('partner_charger_customers', 'allocation_valid_until', 'DATE NULL DEFAULT NULL');
     await addColumn('partner_charger_customers', 'whatsapp_sent', 'TINYINT(1) NOT NULL DEFAULT 0');
     await addColumn('partner_charger_customers', 'whatsapp_campaign_id', 'VARCHAR(64) NULL DEFAULT NULL');

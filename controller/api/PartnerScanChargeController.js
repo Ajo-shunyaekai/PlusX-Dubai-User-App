@@ -159,6 +159,8 @@ const buildSessionSnapshot = (customer, rider, charger, station, accessTag) => (
     charging_type              : charger.charging_type,
     unit_price                 : charger.unit_price,
     charging_mode              : charger.charging_mode,
+    time_limit                 : Number(charger.time_limit) || 0,
+    kw_limit                   : Number(charger.kw_limit) || 0,
     overstay_charge_per_min    : Number(charger.overstay_charge_per_min) || 0,
     overstay_starts_in         : Number(charger.overstay_starts_in) || 0,
     parking_type               : station?.parking_type || 'none',
@@ -280,6 +282,7 @@ export const partnerChargingStart = async (req, resp) => {
         const charger = await queryDB(
             `SELECT pc.charger_id, pc.station_id, pc.charging_type, pc.unit_price, pc.connector_count,
                     pc.charger_status, pc.charging_mode, pc.status,
+                    pc.time_limit, pc.kw_limit,
                     pc.overstay_charge_per_min, pc.overstay_starts_in,
                     ps.station_name
              FROM partner_chargers pc
@@ -723,8 +726,13 @@ export const partnerChargingDetail = async (req, resp) => {
             : sessionTotal(energy_amount, overstay.overstay_amount);
 
         const speedKw = parseFloat(((meter?.power || 0) / 1000).toFixed(2));
-        const sessionCap = Number(customer_data.free_session_minutes) || 0;
-        const dailyCap = Number(customer_data.free_daily_kwh) || 0;
+        const isFreeSession = String(charging_type || 'Free').trim().toLowerCase() !== 'paid';
+        const chargerTimeCap = isFreeSession ? Number(customer_data.time_limit) || 0 : 0;
+        const sessionCap = isFreeSession
+            ? (chargerTimeCap > 0 ? chargerTimeCap : (Number(customer_data.free_session_minutes) || 0))
+            : 0;
+        const sessionKwCap = isFreeSession ? Number(customer_data.kw_limit) || 0 : 0;
+        const dailyCap = isFreeSession ? Number(customer_data.free_daily_kwh) || 0 : 0;
         const hold = Number(chargingData.hold_amount) || 0;
         const summary = chargingData.status === 'C'
             ? summaryFromSession(chargingData, customer_data)
@@ -757,6 +765,10 @@ export const partnerChargingDetail = async (req, resp) => {
                 session_time,
                 minutes_left             : sessionCap > 0 ? Math.max(0, sessionCap - session_time) : null,
                 session_minute_cap       : sessionCap,
+                kw_limit                 : sessionKwCap,
+                kwh_left                 : sessionKwCap > 0
+                    ? Math.max(0, parseFloat((sessionKwCap - total_consumption).toFixed(3)))
+                    : null,
                 kwh_left_today           : kwhLeftToday,
                 energy_amount,
                 overstay_minutes         : overstay.overstay_minutes,

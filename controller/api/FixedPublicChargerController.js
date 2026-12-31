@@ -73,6 +73,53 @@ export const fixedPublicChargerDetail = asyncHandler(async (req, resp) => {
     });
 });
 
+const START_INFO_MODULE = 'fixed-public-charger';
+const START_INFO_TYPE   = 'start-info';
+
+const fillHoldAmount = (value) => String(value || '').split('{hold_amount}').join(String(ENERGY_HOLD_AED));
+
+/** Information screen shown after Start Charging on location details. */
+export const fixedPublicChargerStartInfo = asyncHandler(async (req, resp) => {
+    const params = mergeParam(req);
+    const { isValid, errors } = validateFields(params, { rider_id: ['required'] });
+    if (!isValid) return resp.json({ status: 0, code: 422, message: errors });
+
+    const headingRow = await queryDB(
+        `SELECT heading
+         FROM response_module
+         WHERE name = ? AND status = 1 AND (sub_module IS NULL OR sub_module = '')
+         LIMIT 1`,
+        [START_INFO_MODULE]
+    );
+
+    const [rows] = await db.execute(
+        `SELECT content, sub_module, additional_content
+         FROM response_content
+         WHERE module_name = ? AND response_type = ? AND status = 1
+         ORDER BY CAST(additional_content AS UNSIGNED) ASC, id ASC`,
+        [START_INFO_MODULE, START_INFO_TYPE]
+    );
+
+    if (!rows.length) {
+        return resp.json({ status: 0, code: 422, message: ['Start charging information not found.'] });
+    }
+
+    return resp.json({
+        status  : 1,
+        code    : 200,
+        message : ['Start charging information fetched successfully!'],
+        data    : {
+            heading         : fillHoldAmount(headingRow?.heading) || 'How to start charging',
+            hold_amount_aed : ENERGY_HOLD_AED,
+            steps           : rows.map((row, index) => ({
+                step_no     : Number(row.additional_content) || (index + 1),
+                title       : fillHoldAmount(row.sub_module),
+                description : fillHoldAmount(row.content),
+            })),
+        },
+    });
+});
+
 /** Start Charging, before the QR scanner opens. */
 export const fixedPublicChargerPrepare = asyncHandler(async (req, resp) => {
     const params = mergeParam(req);

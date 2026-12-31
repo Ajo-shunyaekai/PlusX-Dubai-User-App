@@ -61,6 +61,7 @@ import {
 import {
     fixedPublicChargerList,
     fixedPublicChargerDetail,
+    fixedPublicChargerStartInfo,
     fixedPublicChargerPrepare,
     fixedChargingSessions,
 } from '../controller/api/FixedPublicChargerController.js';
@@ -259,6 +260,7 @@ const authzAndAuthRoutes = [
     // PlusX Fixed Public Chargers — separate from the public charging station list
     { method: 'get',   path: '/fixed-public-chargers',            handler: fixedPublicChargerList },
     { method: 'get',   path: '/fixed-public-charger-detail',      handler: fixedPublicChargerDetail },
+    { method: 'get',   path: '/fixed-public-charger-start-info',  handler: fixedPublicChargerStartInfo },
     { method: 'post',  path: '/fixed-public-charger-prepare',     handler: fixedPublicChargerPrepare },
     { method: 'get',   path: '/fixed-charging-sessions',          handler: fixedChargingSessions },
 ];

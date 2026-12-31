@@ -2,7 +2,7 @@ import moment from "moment";
 import crypto from 'crypto';
 import dotenv from "dotenv";
 import bcrypt from "bcryptjs";
-import db from "../../config/db.js";
+import db, { startTransaction, commitTransaction, rollbackTransaction } from "../../config/db.js";
 import emailQueue from "../../emailQueue.js";
 import validateFields from "../../validation.js";
 import generateUniqueId from 'generate-unique-id';
@@ -22,22 +22,21 @@ const linkChargerInstallationInquiryToRider = async (riderId, riderMobile) => {
 
 // Link admin offline RSA bookings, invoices, and order history to rider when mobile_no matches rider_mobile
 const linkOfflineRsaToRider = async (riderId, riderMobile) => {
-    await db.execute(
-        `UPDATE rsa_offline_booking SET rider_id = ? WHERE mobile_no = ? AND rider_id IS NULL`,
+    await db.execute( `
+        UPDATE rsa_offline_booking SET rider_id = ? WHERE mobile_no = ? AND rider_id IS NULL`,
         [riderId, riderMobile]
     );
-    await db.execute(
-        `UPDATE rsa_offline_invoice roi
-         INNER JOIN rsa_offline_booking rob ON rob.request_id = roi.request_id
-         SET roi.rider_id = ?
-         WHERE rob.mobile_no = ? AND roi.rider_id IS NULL`,
+    await db.execute( `UPDATE rsa_offline_invoice roi
+        INNER JOIN rsa_offline_booking rob ON rob.request_id = roi.request_id
+        SET roi.rider_id = ?
+        WHERE rob.mobile_no = ? AND roi.rider_id IS NULL`,
         [riderId, riderMobile]
     );
-    await db.execute(
-        `UPDATE rsa_offline_order_history roh
-         INNER JOIN rsa_offline_booking rob ON rob.request_id = roh.order_id
-         SET roh.rider_id = ?
-         WHERE rob.mobile_no = ? AND roh.rider_id IS NULL`,
+    await db.execute( `
+        UPDATE rsa_offline_order_history roh
+        INNER JOIN rsa_offline_booking rob ON rob.request_id = roh.order_id
+        SET roh.rider_id = ?
+        WHERE rob.mobile_no = ? AND roh.rider_id IS NULL`,
         [riderId, riderMobile]
     );
 };
@@ -245,6 +244,7 @@ export const createOTP = asyncHandler(async (req, resp) => {
         return resp.json({ status: 1, code: 200, data: '', message: ['OTP sent successfully!'] });
         
     } else {
+        
         sendOtp( fullMobile,
             `Your One-Time Password (OTP) for sign-in is: ${otp}. Do not share this OTP with anyone. Thank you for choosing PlusX Electric App!. A6NKWsZKgrz`
         )
@@ -599,8 +599,78 @@ export const deleteImg = asyncHandler(async (req, resp) => {
         message : update.affectedRows > 0 ? ['Rider profile image deleted successfully!'] : ['Oops! Something went wrong. Please try again.'],
     });
 });
- 
+
 export const deleteAccount = asyncHandler(async (req, resp) => {
+    const { rider_id: riderId } = mergeParam(req);
+
+    if (!riderId) {
+        return resp.json({ status: 0, code: 422, message: ["Rider Id is required"] });
+    }
+    const connection = await startTransaction();
+
+    const columns = [ 'rider_id', 'rider_name', 'last_name', 'rider_email', 'country_code', 'rider_mobile',
+        'emirates', 'area', 'country', 'profile_img', 'date_of_birth', 'added_from'
+    ];
+    try {
+        // Get rider details
+        const [riderRows] = await connection.execute(`
+            SELECT ${columns.slice(1).join(', ')}
+            FROM riders
+            WHERE rider_id = ?
+            LIMIT 1
+            FOR UPDATE `, [riderId]
+        );
+        if (!riderRows.length) {
+            await connection.rollback();
+            return resp.json({ status: 0, code: 404, message: ["Rider not found."] });
+        }
+        const rider = riderRows[0];
+
+        // Move previous deleted record into history
+        await connection.execute(`
+            INSERT INTO deleted_riders_history (${columns.join(', ')})
+            SELECT ${columns.join(', ')}
+            FROM deleted_riders
+            WHERE rider_id = ? `, [riderId]
+        );
+        // Insert latest deleted record or update existing record
+        const values = [ riderId, rider.rider_name, rider.last_name, rider.rider_email,
+            rider.country_code, rider.rider_mobile, rider.emirates,
+            rider.area, rider.country, rider.profile_img, rider.date_of_birth, rider.added_from
+        ];
+        const updateFields = columns
+            .slice(1).map(column => `${column} = VALUES(${column})`).join(', ');
+
+        await connection.execute(`
+            INSERT INTO deleted_riders (${columns.join(', ')})
+            VALUES (${columns.map(() => '?').join(', ')})
+            ON DUPLICATE KEY UPDATE ${updateFields} `, values
+        );
+        // Delete original rider
+        await connection.execute(` DELETE FROM riders WHERE rider_id = ? `, [riderId]);
+
+        await commitTransaction(conn);
+
+        // Remove saved cards after successful database transaction
+        await removeAllCards(rider.rider_email);
+
+        return resp.json({
+            status: 1,
+            code: 200,
+            error: false,
+            message: ["Rider Account deleted successfully!"]
+        });
+
+    } catch (err) {
+        await rollbackTransaction(conn);
+        tryCatchErrorHandler(req.originalUrl, err, resp);
+
+    } finally {
+        if (connection) connection.release();
+    }
+});
+
+export const deleteAccountOld = asyncHandler(async (req, resp) => {
     const {rider_id} = mergeParam(req);
     const riderId    = rider_id;
     if (!riderId) return resp.json({ status: 0, code: 422, message: ["Rider Id is required"] });
